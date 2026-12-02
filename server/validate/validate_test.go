@@ -835,7 +835,7 @@ func TestAttestationReportReadsFirstOpaqueField(t *testing.T) {
 		wantErr         error
 	}{
 		{
-			name:            "driver_version_gpu",
+			name:            "driver_version_mismatch_first_copy_gpu",
 			attestationType: abi.GPU,
 			driverVersion:   "535.104.05",
 			ofds: []*pb.OpaqueFieldData{
@@ -857,7 +857,7 @@ func TestAttestationReportReadsFirstOpaqueField(t *testing.T) {
 			wantErr: nil,
 		},
 		{
-			name:            "vbios_version_gpu",
+			name:            "vbios_version_mismatch_first_copy_gpu",
 			attestationType: abi.GPU,
 			driverVersion:   "535.104.05",
 			vbiosVersion:    "04.03.02.01.05",
@@ -881,7 +881,7 @@ func TestAttestationReportReadsFirstOpaqueField(t *testing.T) {
 			wantErr: nil,
 		},
 		{
-			name:            "vbios_version_switch",
+			name:            "vbios_version_mismatch_first_copy_switch",
 			attestationType: abi.SWITCH,
 			vbiosVersion:    "96.10.6D.00.01",
 			ofds: []*pb.OpaqueFieldData{
@@ -928,31 +928,44 @@ func TestAttestationReportReadsFirstOpaqueField(t *testing.T) {
 func TestAttestationReportMalformedVBIOSVersion(t *testing.T) {
 	nonce := []byte("test-nonce")
 	const driverVersion = "535.104.05"
-	report := &pb.AttestationReport{
-		SpdmMeasurementRequest: &pb.SpdmMeasurementRequest{Nonce: nonce},
-		SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{OpaqueData: &pb.OpaqueData{OpaqueFieldData: []*pb.OpaqueFieldData{
-			{DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_DRIVER_VERSION, Data: &pb.OpaqueFieldData_Value{Value: []byte(driverVersion)}},
-			{DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_VBIOS_VERSION, Data: &pb.OpaqueFieldData_Value{Value: []byte{0x01}}},
-		}}},
+	testcases := []struct {
+		name     string
+		rawVBIOS []byte
+	}{
+		{
+			name:     "one_byte",
+			rawVBIOS: []byte{0x01},
+		},
+		{
+			name:     "zero_bytes",
+			rawVBIOS: []byte{},
+		},
 	}
 
-	err := AttestationReport(t.Context(), nil, Options{
-		Nonce:           nonce,
-		DriverVersion:   driverVersion,
-		VBiosVersion:    "96.00.9F.00.01",
-		AttestationType: abi.GPU,
-		DisableRefCheck: true,
-		parseAttestationReport: func([]byte, abi.AttestationType) (*pb.AttestationReport, error) {
-			return report, nil
-		},
-	})
-	if err == nil {
-		t.Fatal("AttestationReport() with a 1-byte GPU VBIOS version succeeded, want error")
-	}
-	var vbiosMismatchErr *VBiosVersionMismatchError
-	var driverMismatchErr *DriverVersionMismatchError
-	if errors.As(err, &vbiosMismatchErr) || errors.As(err, &driverMismatchErr) {
-		t.Errorf("AttestationReport() with a 1-byte GPU VBIOS version error = %v, want a VBIOS format error, not a version mismatch", err)
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := &pb.AttestationReport{
+				SpdmMeasurementRequest: &pb.SpdmMeasurementRequest{Nonce: nonce},
+				SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{OpaqueData: &pb.OpaqueData{OpaqueFieldData: []*pb.OpaqueFieldData{
+					{DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_DRIVER_VERSION, Data: &pb.OpaqueFieldData_Value{Value: []byte(driverVersion)}},
+					{DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_VBIOS_VERSION, Data: &pb.OpaqueFieldData_Value{Value: tc.rawVBIOS}},
+				}}},
+			}
+
+			err := AttestationReport(t.Context(), nil, Options{
+				Nonce:           nonce,
+				DriverVersion:   driverVersion,
+				VBiosVersion:    "96.00.9F.00.01",
+				AttestationType: abi.GPU,
+				DisableRefCheck: true,
+				parseAttestationReport: func([]byte, abi.AttestationType) (*pb.AttestationReport, error) {
+					return report, nil
+				},
+			})
+			if !errors.Is(err, utility.ErrInvalidVBIOSVersion) {
+				t.Errorf("AttestationReport() with GPU VBIOS bytes %x error = %v, want %v", tc.rawVBIOS, err, utility.ErrInvalidVBIOSVersion)
+			}
+		})
 	}
 }
 

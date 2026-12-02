@@ -82,8 +82,9 @@ func runtimeMeasurements(measurementBlocks []*pb.MeasurementBlock) map[int]strin
 }
 
 // reportVersions returns the driver and VBIOS versions from ofds, returning an empty string for any
-// missing field. It reads the first field of each type because RIM lookup and verification use
-// abi.ExtractOpaqueValue and this function must inspect the same copy.
+// missing field. It reads the first VBIOS version because VBIOS RIM lookup reads the first copy
+// with abi.ExtractOpaqueValue, and both checks must inspect the same value. It reads the first
+// driver version for consistency.
 func reportVersions(ofds []*pb.OpaqueFieldData, attestationType abi.AttestationType) (driverVersion, vbiosVersion string, err error) {
 	// If present, remove the trailing null byte from the driver version.
 	driverVersion = string(bytes.TrimSuffix(abi.ExtractOpaqueValue(ofds, pb.OpaqueDataType_OPAQUE_FIELD_ID_DRIVER_VERSION), []byte{0x00}))
