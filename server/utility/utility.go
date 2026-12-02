@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -76,9 +77,12 @@ func readFieldAsLittleEndian(data []byte) string {
 	return result.String()
 }
 
+// ErrInvalidVBIOSVersion is returned when a GPU VBIOS version field has an invalid length.
+var ErrInvalidVBIOSVersion = errors.New("invalid GPU VBIOS version length")
+
 // FormatVbiosVersion formats the VBIOS version field of an attestation report.
-// For abi.GPU, version must have an even length of at least 2 bytes, and the result is
-// dot-separated hex bytes, for example "96.00.9f.00.01".
+// For abi.GPU, version must have an even length of at least 2 bytes (otherwise it wraps
+// ErrInvalidVBIOSVersion), and the result is dot-separated hex bytes, for example "96.00.9f.00.01".
 // For abi.SWITCH, the result is version as a string.
 // For other modes, it returns *abi.UnsupportedAttestationTypeError.
 func FormatVbiosVersion(version []byte, mode abi.AttestationType) (string, error) {
@@ -101,7 +105,7 @@ func formatGpuVbiosVersion(version []byte) (string, error) {
 	// NVIDIA does not check this length, but an odd length gives an odd-length version,
 	// and every known RIM file ID has a 10-hex-character version.
 	if len(version) < 2 || len(version)%2 != 0 {
-		return "", fmt.Errorf("invalid GPU VBIOS version length %d: want an even number of bytes, at least 2", len(version))
+		return "", fmt.Errorf("%w %d: want an even number of bytes, at least 2", ErrInvalidVBIOSVersion, len(version))
 	}
 	value := readFieldAsLittleEndian(version)
 
