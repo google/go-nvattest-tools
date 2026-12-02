@@ -80,29 +80,35 @@ const (
 	// OpaqueDataHeaderSize is the size (in bytes) of the header fields in a legacy opaque data field.
 	OpaqueDataHeaderSize = OpaqueDataTypeFieldSize + OpaqueDataSizeFieldSize
 
-	// TypedOpaqueDataHeaderSize is the size (in bytes) of the header fields in a typed (NVDAOD) opaque data field.
-	TypedOpaqueDataHeaderSize = OpaqueDataTypeFieldSize + OpaqueDataValueTypeFieldSize + OpaqueDataSizeFieldSize
+	// TypedTLVHeaderSize is the size (in bytes) of the per-field TLV header (type, value type, size)
+	// in NVDAOD opaque data. Do not confuse it with NVDAODContainerHeaderSize, which is the size of
+	// the header that precedes all TLV fields.
+	TypedTLVHeaderSize = OpaqueDataTypeFieldSize + OpaqueDataValueTypeFieldSize + OpaqueDataSizeFieldSize
 
-	// OpaqueDataHeaderMagic is the 6-byte magic prefix for SPDM Opaque Data v2 ("NVDAOD").
-	OpaqueDataHeaderMagic = "NVDAOD"
+	// NVDAODContainerMagic is the 6-byte magic prefix of the SPDM Opaque Data v2 container header.
+	NVDAODContainerMagic = "NVDAOD"
 
-	// OpaqueDataHeaderMagicSize is the size (in bytes) of the NVDAOD magic prefix.
-	OpaqueDataHeaderMagicSize = 6
+	// NVDAODContainerMagicSize is the size (in bytes) of the NVDAOD magic prefix.
+	NVDAODContainerMagicSize = 6
 
-	// NvdaodHeaderSize is the size (in bytes) of the NVDAOD container header.
-	NvdaodHeaderSize = 12
+	// NVDAODContainerHeaderSize is the size (in bytes) of the NVDAOD container header that precedes
+	// the typed TLV fields.
+	NVDAODContainerHeaderSize = 12
 
-	// NvdaodHeaderProfileOffset is the byte offset of the uint16 profile field in the NVDAOD header.
-	NvdaodHeaderProfileOffset = 6
+	// NVDAODContainerProfileOffset is the byte offset of the uint16 profile field in the NVDAOD container header.
+	NVDAODContainerProfileOffset = 6
 
-	// NvdaodHeaderMajorOffset is the byte offset of the uint8 major version field in the NVDAOD header.
-	NvdaodHeaderMajorOffset = 8
+	// NVDAODContainerProfileSize is the size (in bytes) of the profile field in the NVDAOD container header.
+	NVDAODContainerProfileSize = 2
 
-	// NvdaodHeaderMinorOffset is the byte offset of the uint8 minor version field in the NVDAOD header.
-	NvdaodHeaderMinorOffset = 9
+	// NVDAODContainerMajorOffset is the byte offset of the uint8 major version field in the NVDAOD container header.
+	NVDAODContainerMajorOffset = 8
 
-	// OpaqueDataRequiredProfile is the expected profile value in the NVDAOD header.
-	OpaqueDataRequiredProfile = 0
+	// NVDAODContainerMinorOffset is the byte offset of the uint8 minor version field in the NVDAOD container header.
+	NVDAODContainerMinorOffset = 9
+
+	// NVDAODContainerRequiredProfile is the only supported profile value in the NVDAOD container header.
+	NVDAODContainerRequiredProfile = 0
 
 	// MaxOpaqueDataVersionSize is the maximum size (in bytes) of the legacy opaque data version field.
 	MaxOpaqueDataVersionSize = 8

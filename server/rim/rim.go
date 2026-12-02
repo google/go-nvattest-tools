@@ -200,11 +200,16 @@ type GoldenMeasurement struct {
 	Active       bool
 }
 
-// OpaqueRecord represents an opaque data golden record extracted from the RIM (index >= 0x1000).
+// OpaqueRecord represents an opaque data golden record extracted from the RIM. See
+// (*Data).OpaqueRecords for the RIM format.
 type OpaqueRecord struct {
-	TypeID          uint16
-	Name            string
-	MinSVN          uint64
+	// TypeID is the type ID of the opaque data field that the record applies to.
+	TypeID uint16
+	// Name is the name attribute of the record.
+	Name string
+	// MinSVN is the minimum security version number that the opaque data field must report.
+	MinSVN uint64
+	// IncludeInResult is true if the ns3:includeInResult attribute of the record is "True".
 	IncludeInResult bool
 }
 
@@ -411,14 +416,32 @@ func (d *Data) Measurements(rimName, hashFunctionNamespace string) ([]GoldenMeas
 	return finalMeasurements, nil
 }
 
-// OpaqueRecords returns the active opaque data records (index >= 0x1000) from the RIM.
+// OpaqueRecords returns the active opaque data records from the RIM.
+//
+// An opaque data record is a child element of the Payload element whose index attribute is in
+// the range [OpaqueDataRIMIndexBase, OpaqueDataRIMIndexMax], that is [0x1000, 0x10FFF]. The record
+// applies to the opaque data field of the attestation report with type ID
+// index - OpaqueDataRIMIndexBase, which is the TypeID of the returned record. Elements with a
+// smaller index are measurements (see Measurements), and elements without an index are skipped.
+// Records whose active attribute is not "true" or "True" are skipped.
+//
+// Each active record must have a non-empty name attribute and an ns3:minSvn attribute (in the
+// OpaqueDataNamespace namespace) that holds an unsigned decimal integer. The ns3:includeInResult
+// attribute is optional.
+//
+// OpaqueRecords returns an error that wraps:
+//   - ErrRootElementNil if the RIM has no root element.
+//   - ErrElementNotFound if the RIM has no Payload element.
+//   - ErrRimSchemaValidationFailed if an index is not an integer or is greater than
+//     OpaqueDataRIMIndexMax, or if an active record has no name, or has a missing or invalid
+//     ns3:minSvn.
 func (d *Data) OpaqueRecords() ([]OpaqueRecord, error) {
 	if d == nil || d.root == nil {
-		return nil, nil
+		return nil, fmt.Errorf("%w", ErrRootElementNil)
 	}
 	payload := d.root.FindElement("Payload")
 	if payload == nil {
-		return nil, fmt.Errorf("%w", ErrElementNotFound)
+		return nil, fmt.Errorf("%w - Payload tag", ErrElementNotFound)
 	}
 
 	var records []OpaqueRecord

@@ -1086,15 +1086,14 @@ func (x *DmtfMeasurement) GetValue() []byte {
 }
 
 // OpaqueDataFormatVersion represents the format version extracted from the
-// SPDM Opaque Data ("NVDAOD") header when present.
+// SPDM Opaque Data ("NVDAOD") header. It is set only when the opaque data
+// starts with that header.
 type OpaqueDataFormatVersion struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The major version of the opaque data format.
 	Major uint32 `protobuf:"varint,1,opt,name=major,proto3" json:"major,omitempty"`
 	// The minor version of the opaque data format.
-	Minor uint32 `protobuf:"varint,2,opt,name=minor,proto3" json:"minor,omitempty"`
-	// True if the opaque data starts with the "NVDAOD" header.
-	HasHeader     bool `protobuf:"varint,3,opt,name=has_header,json=hasHeader,proto3" json:"has_header,omitempty"`
+	Minor         uint32 `protobuf:"varint,2,opt,name=minor,proto3" json:"minor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1143,13 +1142,6 @@ func (x *OpaqueDataFormatVersion) GetMinor() uint32 {
 	return 0
 }
 
-func (x *OpaqueDataFormatVersion) GetHasHeader() bool {
-	if x != nil {
-		return x.HasHeader
-	}
-	return false
-}
-
 // Opaque Data refers to data structures or interfaces where the internal
 // implementation or data layout is hidden from the user. It primarily includes
 // information such as driver/vbios version, gpu info, board id, project sku,
@@ -1158,7 +1150,8 @@ type OpaqueData struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// A list of opaque field data.
 	OpaqueFieldData []*OpaqueFieldData `protobuf:"bytes,1,rep,name=opaque_field_data,json=opaqueFieldData,proto3" json:"opaque_field_data,omitempty"`
-	// Format version parsed from the "NVDAOD" header, if present.
+	// Format version parsed from the "NVDAOD" header. Unset if the opaque data
+	// has no such header (legacy format).
 	FormatVersion *OpaqueDataFormatVersion `protobuf:"bytes,2,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2142,12 +2135,10 @@ const file_nvattest_proto_rawDesc = "" +
 	"value_type\x18\x01 \x01(\fR\tvalueType\x12\x1d\n" +
 	"\n" +
 	"value_size\x18\x02 \x01(\x05R\tvalueSize\x12\x14\n" +
-	"\x05value\x18\x03 \x01(\fR\x05value\"d\n" +
+	"\x05value\x18\x03 \x01(\fR\x05value\"E\n" +
 	"\x17OpaqueDataFormatVersion\x12\x14\n" +
 	"\x05major\x18\x01 \x01(\rR\x05major\x12\x14\n" +
-	"\x05minor\x18\x02 \x01(\rR\x05minor\x12\x1d\n" +
-	"\n" +
-	"has_header\x18\x03 \x01(\bR\thasHeader\"\x9d\x01\n" +
+	"\x05minor\x18\x02 \x01(\rR\x05minor\"\x9d\x01\n" +
 	"\n" +
 	"OpaqueData\x12E\n" +
 	"\x11opaque_field_data\x18\x01 \x03(\v2\x19.nvattest.OpaqueFieldDataR\x0fopaqueFieldData\x12H\n" +

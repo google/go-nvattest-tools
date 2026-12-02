@@ -190,14 +190,13 @@ message DmtfMeasurement {
 }
 
 // OpaqueDataFormatVersion represents the format version extracted from the
-// SPDM Opaque Data ("NVDAOD") header when present.
+// SPDM Opaque Data ("NVDAOD") header. It is set only when the opaque data
+// starts with that header.
 message OpaqueDataFormatVersion {
   // The major version of the opaque data format.
   uint32 major = 1;
   // The minor version of the opaque data format.
   uint32 minor = 2;
-  // True if the opaque data starts with the "NVDAOD" header.
-  bool has_header = 3;
 }
 
 // Opaque Data refers to data structures or interfaces where the internal
@@ -207,7 +206,8 @@ message OpaqueDataFormatVersion {
 message OpaqueData {
   // A list of opaque field data.
   repeated OpaqueFieldData opaque_field_data = 1;
-  // Format version parsed from the "NVDAOD" header, if present.
+  // Format version parsed from the "NVDAOD" header. Unset if the opaque data
+  // has no such header (legacy format).
   OpaqueDataFormatVersion format_version = 2;
 }
 

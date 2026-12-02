@@ -1,10 +1,13 @@
 package validate
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -538,6 +541,8 @@ func TestAttestationReport(t *testing.T) {
 	rimVbiosErr := fmt.Errorf("rim vbios error")
 	measurementDriverErr := fmt.Errorf("measurement driver error")
 	measurementVbiosErr := fmt.Errorf("measurement vbios error")
+	opaqueDriverErr := fmt.Errorf("opaque records driver error")
+	opaqueVbiosErr := fmt.Errorf("opaque records vbios error")
 
 	defaultGpuAttestationReportFunc := func() (*pb.AttestationReport, error) {
 		return abi.RawAttestationReportToProto(testdata.RawGpuAttestationReportTestData.RawAttestationReport, abi.GPU)
@@ -579,6 +584,10 @@ func TestAttestationReport(t *testing.T) {
 		driverMeasurementsErr error
 		vbiosMeasurements     []rim.GoldenMeasurement
 		vbiosMeasurementsErr  error
+		driverOpaqueRecords   []rim.OpaqueRecord
+		driverOpaqueErr       error
+		vbiosOpaqueRecords    []rim.OpaqueRecord
+		vbiosOpaqueErr        error
 		// Expected results
 		wantErr                   error
 		wantDefaultRIMClientCalls int
@@ -770,10 +779,79 @@ func TestAttestationReport(t *testing.T) {
 			vbiosMeasurements:     []rim.GoldenMeasurement{testGpuGoldenMeasurementsValues[11]},
 			wantErr:               &MismatchedMeasurementsError{[]mismatchedMeasurement{{index: 11, goldenMeasurementValues: testGpuGoldenMeasurementsValues[11].Values, runtimeMeasurementValue: "413d008cedd5526a79455a178154328ce960af252bdb06e7fe4080049add412488cac39ecf3d80efbdc6bdd363861773"}, {index: 40, goldenMeasurementValues: testGpuGoldenMeasurementsValues[40].Values, runtimeMeasurementValue: "9d2c6389c070dde430ffd510cad0c546fb9a73b9ee7a478fa804d2ab14c674487abdc7aa12d90215ced4f3678f2765fa"}}},
 		},
+		{
+			name:                  "gpu_driver_extract_opaque_records_error",
+			nonce:                 testdata.RawGpuAttestationReportTestData.Nonce,
+			driverVersion:         testdata.RawGpuAttestationReportTestData.DriverVersion,
+			vbiosVersion:          testdata.RawGpuAttestationReportTestData.VBiosVersion,
+			attestationReportFunc: defaultGpuAttestationReportFunc,
+			attestationType:       abi.GPU,
+			rimClient:             &test.MockRimClient{},
+			driverMeasurements:    gpuDriverMeasurements,
+			vbiosMeasurements:     gpuVBiosMeasurements,
+			driverOpaqueErr:       opaqueDriverErr,
+			wantErr:               opaqueDriverErr,
+		},
+		{
+			name:                  "gpu_vbios_extract_opaque_records_error",
+			nonce:                 testdata.RawGpuAttestationReportTestData.Nonce,
+			driverVersion:         testdata.RawGpuAttestationReportTestData.DriverVersion,
+			vbiosVersion:          testdata.RawGpuAttestationReportTestData.VBiosVersion,
+			attestationReportFunc: defaultGpuAttestationReportFunc,
+			attestationType:       abi.GPU,
+			rimClient:             &test.MockRimClient{},
+			driverMeasurements:    gpuDriverMeasurements,
+			vbiosMeasurements:     gpuVBiosMeasurements,
+			vbiosOpaqueErr:        opaqueVbiosErr,
+			wantErr:               opaqueVbiosErr,
+		},
+		{
+			// The legacy GPU report has no field with the type ID 37, so a RIM that requires a
+			// minimum SVN for it must fail the validation.
+			name:                  "opaque_record_missing_in_report_error_gpu",
+			nonce:                 testdata.RawGpuAttestationReportTestData.Nonce,
+			driverVersion:         testdata.RawGpuAttestationReportTestData.DriverVersion,
+			vbiosVersion:          testdata.RawGpuAttestationReportTestData.VBiosVersion,
+			attestationReportFunc: defaultGpuAttestationReportFunc,
+			attestationType:       abi.GPU,
+			rimClient:             &test.MockRimClient{},
+			driverMeasurements:    gpuDriverMeasurements,
+			vbiosMeasurements:     gpuVBiosMeasurements,
+			driverOpaqueRecords:   []rim.OpaqueRecord{{TypeID: 37, Name: "FSP_UCODE_SVN", MinSVN: 1}},
+			wantErr:               &MismatchedOpaqueRecordsError{[]mismatchedOpaqueRecord{{typeID: 37, name: "FSP_UCODE_SVN", expectedSvn: 1, reason: "missing in attestation report"}}},
+		},
+		{
+			name:                  "opaque_record_conflict_error_gpu",
+			nonce:                 testdata.RawGpuAttestationReportTestData.Nonce,
+			driverVersion:         testdata.RawGpuAttestationReportTestData.DriverVersion,
+			vbiosVersion:          testdata.RawGpuAttestationReportTestData.VBiosVersion,
+			attestationReportFunc: defaultGpuAttestationReportFunc,
+			attestationType:       abi.GPU,
+			rimClient:             &test.MockRimClient{},
+			driverMeasurements:    gpuDriverMeasurements,
+			vbiosMeasurements:     gpuVBiosMeasurements,
+			driverOpaqueRecords:   []rim.OpaqueRecord{{TypeID: 37, Name: "FSP_UCODE_SVN", MinSVN: 1}},
+			vbiosOpaqueRecords:    []rim.OpaqueRecord{{TypeID: 37, Name: "FSP_UCODE_SVN", MinSVN: 1}},
+			wantErr:               &OpaqueRecordConflictError{typeID: 37, name: "FSP_UCODE_SVN"},
+		},
+		{
+			// Opaque records apply only to GPU attestation.
+			name:                  "opaque_records_not_read_for_switch",
+			nonce:                 testdata.RawSwitchAttestationReportTestData.Nonce,
+			vbiosVersion:          testdata.RawSwitchAttestationReportTestData.VBiosVersion,
+			attestationReportFunc: defaultSwitchAttestationReportFunc,
+			attestationType:       abi.SWITCH,
+			rimClient:             &test.MockRimClient{},
+			vbiosMeasurements:     switchVBiosMeasurements,
+			driverOpaqueErr:       opaqueDriverErr,
+			vbiosOpaqueErr:        opaqueVbiosErr,
+			wantErr:               nil,
+		},
 	}
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
+			restoreUtilityFuncs(t)
 			utility.DriverRIMData = func(context.Context, string, *pb.AttestationReport, rim.Client, pb.GpuArchitectureType) (*rim.Data, error) {
 				return &rim.Data{}, tc.driverRIMDataErr
 			}
@@ -788,6 +866,12 @@ func TestAttestationReport(t *testing.T) {
 			}
 			utility.VbiosGoldenMeasurements = func(utility.RIMExtractor) ([]rim.GoldenMeasurement, error) {
 				return tc.vbiosMeasurements, tc.vbiosMeasurementsErr
+			}
+			utility.DriverOpaqueRecords = func(utility.OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+				return tc.driverOpaqueRecords, tc.driverOpaqueErr
+			}
+			utility.VbiosOpaqueRecords = func(utility.OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+				return tc.vbiosOpaqueRecords, tc.vbiosOpaqueErr
 			}
 
 			defaultRimClientCallCount := 0
@@ -813,7 +897,7 @@ func TestAttestationReport(t *testing.T) {
 					return x == y
 				}
 				return x.Error() == y.Error()
-			}), cmp.AllowUnexported(MismatchedMeasurementsError{}, mismatchedMeasurement{}, NonceMismatchError{}, DriverVersionMismatchError{}, VBiosVersionMismatchError{}, abi.ParsingError{})) {
+			}), cmp.AllowUnexported(MismatchedMeasurementsError{}, mismatchedMeasurement{}, NonceMismatchError{}, DriverVersionMismatchError{}, VBiosVersionMismatchError{}, abi.ParsingError{}, MismatchedOpaqueRecordsError{}, mismatchedOpaqueRecord{}, OpaqueRecordConflictError{})) {
 				t.Errorf("AttestationReport() error = %v, want %v", got, tc.wantErr)
 			}
 			if defaultRimClientCallCount != tc.wantDefaultRIMClientCalls {
@@ -828,7 +912,7 @@ func TestDoOpaqueRecordsMatch(t *testing.T) {
 		return &pb.AttestationReport{
 			SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
 				OpaqueData: &pb.OpaqueData{
-					FormatVersion:   &pb.OpaqueDataFormatVersion{Major: 2, Minor: 0, HasHeader: true},
+					FormatVersion:   &pb.OpaqueDataFormatVersion{Major: 2, Minor: 0},
 					OpaqueFieldData: fields,
 				},
 			},
@@ -991,6 +1075,216 @@ func TestDoOpaqueRecordsMatch(t *testing.T) {
 			got := doOpaqueRecordsMatch(makeReportWithOpaqueFields(tc.reportFields), opts)
 			if diff := cmp.Diff(tc.wantErr, got, cmp.AllowUnexported(MismatchedOpaqueRecordsError{}, mismatchedOpaqueRecord{}, OpaqueRecordConflictError{})); diff != "" {
 				t.Errorf("doOpaqueRecordsMatch() diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// restoreUtilityFuncs restores, when the test ends, the utility functions that tests replace
+// with stubs.
+func restoreUtilityFuncs(t *testing.T) {
+	t.Helper()
+	driverRIMData, gpuVbiosRIMData, switchBiosRIMData := utility.DriverRIMData, utility.GpuVbiosRIMData, utility.SwitchBiosRIMData
+	driverGoldenMeasurements, vbiosGoldenMeasurements := utility.DriverGoldenMeasurements, utility.VbiosGoldenMeasurements
+	driverOpaqueRecords, vbiosOpaqueRecords := utility.DriverOpaqueRecords, utility.VbiosOpaqueRecords
+	t.Cleanup(func() {
+		utility.DriverRIMData, utility.GpuVbiosRIMData, utility.SwitchBiosRIMData = driverRIMData, gpuVbiosRIMData, switchBiosRIMData
+		utility.DriverGoldenMeasurements, utility.VbiosGoldenMeasurements = driverGoldenMeasurements, vbiosGoldenMeasurements
+		utility.DriverOpaqueRecords, utility.VbiosOpaqueRecords = driverOpaqueRecords, vbiosOpaqueRecords
+	})
+}
+
+// rimWithOpaqueRecords returns the RIM file with the given name from the test data, with the
+// given Resource elements appended to its Payload element.
+func rimWithOpaqueRecords(t *testing.T, name string, resources ...string) []byte {
+	t.Helper()
+	rimBytes, err := testdata.ReadXMLFile(name)
+	if err != nil {
+		t.Fatalf("testdata.ReadXMLFile(%q) failed: %v", name, err)
+	}
+	if len(resources) == 0 {
+		return rimBytes
+	}
+	const payloadEnd = "</ns0:Payload>"
+	if bytes.Count(rimBytes, []byte(payloadEnd)) != 1 {
+		t.Fatalf("RIM %q does not have exactly one %q", name, payloadEnd)
+	}
+	return bytes.Replace(rimBytes, []byte(payloadEnd), []byte(strings.Join(resources, "\n")+"\n"+payloadEnd), 1)
+}
+
+// opaqueRecordResource returns a RIM Resource element for an opaque data record.
+func opaqueRecordResource(index int, name, minSvn string) string {
+	return fmt.Sprintf(`<ns0:Resource xmlns:ns3=%q index="%d" active="True" name=%q ns3:minSvn=%q ns3:includeInResult="True"/>`, rim.OpaqueDataNamespace, index, name, minSvn)
+}
+
+// TestAttestationReportOpaqueRecordsFromRIM validates a real attestation report in the NVDAOD
+// opaque data format against opaque data records that are read from real RIM files. The report
+// parser, the RIM parser, and the extraction of the opaque data records are not stubbed. In the
+// report, the opaque data field 37 (FSP_UCODE_SVN) is a MIN_SVN field with the value 0.
+func TestAttestationReportOpaqueRecordsFromRIM(t *testing.T) {
+	const (
+		driverRIM = "rim/NV_GPU_DRIVER_GH100_550.90.07.xml"
+		vbiosRIM  = "rim/NV_GPU_VBIOS_1010_0200_882_96009F0001.xml"
+		// RIM index of the record for the opaque data field 37.
+		fspUcodeSvnIndex = rim.OpaqueDataRIMIndexBase + 37
+	)
+
+	rawReport := testdata.NvdaodGpuAttestationReport
+	report, err := abi.RawAttestationReportToProto(rawReport, abi.GPU)
+	if err != nil {
+		t.Fatalf("abi.RawAttestationReportToProto() failed: %v", err)
+	}
+	ofds := report.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData()
+	if svn := abi.ExtractOpaqueFieldByRawType(ofds, 37); svn == nil || !bytes.Equal(svn.GetValue(), []byte{0, 0}) {
+		t.Fatalf("opaque data field 37 of the report = %v, want a field with the value [0 0]", svn)
+	}
+	driverVersion := string(bytes.TrimSuffix(abi.ExtractOpaqueValue(ofds, pb.OpaqueDataType_OPAQUE_FIELD_ID_DRIVER_VERSION), []byte{0}))
+	vbiosVersion, err := utility.FormatVbiosVersion(abi.ExtractOpaqueValue(ofds, pb.OpaqueDataType_OPAQUE_FIELD_ID_VBIOS_VERSION), abi.GPU)
+	if err != nil {
+		t.Fatalf("utility.FormatVbiosVersion() failed: %v", err)
+	}
+
+	// The measurements of the test RIM files are for another driver and VBIOS, so the golden
+	// measurements are taken from the report. This test is about the opaque data records.
+	blocks := report.GetSpdmMeasurementResponse().GetMeasurementRecord().GetMeasurementBlocks()
+	if len(blocks) < 2 {
+		t.Fatalf("report has %d measurement blocks, want at least 2", len(blocks))
+	}
+	goldenMeasurement := func(block *pb.MeasurementBlock) []rim.GoldenMeasurement {
+		value := block.GetDmtfMeasurement().GetValue()
+		return []rim.GoldenMeasurement{{
+			Values:       []string{hex.EncodeToString(value)},
+			Index:        int(block.GetIndex()) - 1,
+			Size:         len(value),
+			Alternatives: 1,
+			Active:       true,
+		}}
+	}
+
+	testcases := []struct {
+		name           string
+		driverRecords  []string
+		vbiosRecords   []string
+		wantErrIs      error
+		wantErrAs      any
+		wantErrMessage string
+	}{
+		{
+			name: "no_opaque_records_in_rims",
+		},
+		{
+			name:          "min_svn_equal_to_runtime_svn",
+			driverRecords: []string{opaqueRecordResource(fspUcodeSvnIndex, "FSP_UCODE_SVN", "0")},
+		},
+		{
+			name:         "min_svn_equal_to_runtime_svn_in_vbios_rim",
+			vbiosRecords: []string{opaqueRecordResource(fspUcodeSvnIndex, "FSP_UCODE_SVN", "0")},
+		},
+		{
+			name:           "min_svn_greater_than_runtime_svn",
+			driverRecords:  []string{opaqueRecordResource(fspUcodeSvnIndex, "FSP_UCODE_SVN", "1")},
+			wantErrAs:      new(*MismatchedOpaqueRecordsError),
+			wantErrMessage: "runtime SVN 0 is less than minimum SVN 1",
+		},
+		{
+			name:           "min_svn_greater_than_runtime_svn_in_vbios_rim",
+			vbiosRecords:   []string{opaqueRecordResource(fspUcodeSvnIndex, "FSP_UCODE_SVN", "1")},
+			wantErrAs:      new(*MismatchedOpaqueRecordsError),
+			wantErrMessage: "runtime SVN 0 is less than minimum SVN 1",
+		},
+		{
+			name:           "malformed_min_svn",
+			driverRecords:  []string{opaqueRecordResource(fspUcodeSvnIndex, "FSP_UCODE_SVN", "not_an_int")},
+			wantErrIs:      rim.ErrRimSchemaValidationFailed,
+			wantErrMessage: "invalid ns3:minSvn",
+		},
+		{
+			name:           "malformed_min_svn_in_vbios_rim",
+			vbiosRecords:   []string{opaqueRecordResource(fspUcodeSvnIndex, "FSP_UCODE_SVN", "not_an_int")},
+			wantErrIs:      rim.ErrRimSchemaValidationFailed,
+			wantErrMessage: "invalid ns3:minSvn",
+		},
+		{
+			// The report has no opaque data field with the type ID 1000.
+			name:           "record_for_field_missing_in_report",
+			driverRecords:  []string{opaqueRecordResource(rim.OpaqueDataRIMIndexBase+1000, "UNKNOWN_SVN", "0")},
+			wantErrAs:      new(*MismatchedOpaqueRecordsError),
+			wantErrMessage: "missing in attestation report",
+		},
+		{
+			// The opaque data field 3 (driver version) is not a MIN_SVN field.
+			name:           "record_for_field_that_is_not_min_svn",
+			driverRecords:  []string{opaqueRecordResource(rim.OpaqueDataRIMIndexBase+3, "DRIVER_VERSION", "0")},
+			wantErrAs:      new(*MismatchedOpaqueRecordsError),
+			wantErrMessage: "unexpected value type",
+		},
+		{
+			name:           "same_record_in_driver_and_vbios_rims",
+			driverRecords:  []string{opaqueRecordResource(fspUcodeSvnIndex, "FSP_UCODE_SVN", "0")},
+			vbiosRecords:   []string{opaqueRecordResource(fspUcodeSvnIndex, "FSP_UCODE_SVN", "0")},
+			wantErrAs:      new(*OpaqueRecordConflictError),
+			wantErrMessage: "conflicting opaque record",
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			driverRIMData, err := rim.Parse(rimWithOpaqueRecords(t, driverRIM, tc.driverRecords...))
+			if err != nil {
+				t.Fatalf("rim.Parse(driver RIM) failed: %v", err)
+			}
+			vbiosRIMData, err := rim.Parse(rimWithOpaqueRecords(t, vbiosRIM, tc.vbiosRecords...))
+			if err != nil {
+				t.Fatalf("rim.Parse(VBIOS RIM) failed: %v", err)
+			}
+
+			restoreUtilityFuncs(t)
+			utility.DriverRIMData = func(context.Context, string, *pb.AttestationReport, rim.Client, pb.GpuArchitectureType) (*rim.Data, error) {
+				return driverRIMData, nil
+			}
+			utility.GpuVbiosRIMData = func(context.Context, *pb.AttestationReport, rim.Client) (*rim.Data, error) {
+				return vbiosRIMData, nil
+			}
+			utility.DriverGoldenMeasurements = func(utility.RIMExtractor) ([]rim.GoldenMeasurement, error) {
+				return goldenMeasurement(blocks[0]), nil
+			}
+			utility.VbiosGoldenMeasurements = func(utility.RIMExtractor) ([]rim.GoldenMeasurement, error) {
+				return goldenMeasurement(blocks[1]), nil
+			}
+			// Other tests in this package replace these functions and do not restore them.
+			utility.DriverOpaqueRecords = func(rimData utility.OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+				return rimData.OpaqueRecords()
+			}
+			utility.VbiosOpaqueRecords = func(rimData utility.OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+				return rimData.OpaqueRecords()
+			}
+
+			got := AttestationReport(context.Background(), rawReport, Options{
+				Nonce:           report.GetSpdmMeasurementRequest().GetNonce(),
+				DriverVersion:   driverVersion,
+				VBiosVersion:    vbiosVersion,
+				AttestationType: abi.GPU,
+				RimClient:       &test.MockRimClient{},
+				GpuArch:         pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+			})
+
+			if tc.wantErrIs == nil && tc.wantErrAs == nil {
+				if got != nil {
+					t.Errorf("AttestationReport() error = %v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("AttestationReport() error = nil, want error containing %q", tc.wantErrMessage)
+			}
+			if tc.wantErrIs != nil && !errors.Is(got, tc.wantErrIs) {
+				t.Errorf("AttestationReport() error = %v, want error that wraps %v", got, tc.wantErrIs)
+			}
+			if tc.wantErrAs != nil && !errors.As(got, tc.wantErrAs) {
+				t.Errorf("AttestationReport() error = %v (%T), want error of type %T", got, got, tc.wantErrAs)
+			}
+			if !strings.Contains(got.Error(), tc.wantErrMessage) {
+				t.Errorf("AttestationReport() error = %q, want substring %q", got.Error(), tc.wantErrMessage)
 			}
 		})
 	}

@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/google/go-nvattest-tools/abi"
@@ -34,8 +33,11 @@ func ValidateModes(quote *pb.GpuAttestationQuote, expectedMode string) error {
 
 		// 1.1 Skip if the version is not available or is less than 1. Older opaque data versions
 		// do not contain the feature flags required to determine the attestation mode.
-		major, ok := extractOpaqueDataMajorVersion(report.GetSpdmMeasurementResponse().GetOpaqueData())
-		if !ok || major < 1 {
+		version, err := abi.OpaqueDataVersion(report.GetSpdmMeasurementResponse().GetOpaqueData())
+		if err != nil {
+			return fmt.Errorf("failed to get opaque data version for GPU %v: %w", gpuInfo.GetUuid(), err)
+		}
+		if version < 1 {
 			continue
 		}
 
@@ -53,32 +55,6 @@ func ValidateModes(quote *pb.GpuAttestationQuote, expectedMode string) error {
 	}
 
 	return nil
-}
-
-func extractOpaqueDataMajorVersion(od *pb.OpaqueData) (int, bool) {
-	if od == nil {
-		return 0, false
-	}
-	if od.GetFormatVersion().GetHasHeader() {
-		return int(od.GetFormatVersion().GetMajor()), true
-	}
-	versionBytes := abi.ExtractOpaqueValue(od.GetOpaqueFieldData(), pb.OpaqueDataType_OPAQUE_FIELD_ID_OPAQUE_DATA_VERSION)
-	if len(versionBytes) == 0 {
-		return 0, false
-	}
-	versionStr := string(versionBytes)
-	parts := strings.Split(versionStr, ".")
-	if major, err := strconv.Atoi(parts[0]); err == nil {
-		return major, true
-	}
-	if len(versionBytes) <= abi.MaxOpaqueDataVersionSize {
-		var val uint64
-		for i := 0; i < len(versionBytes); i++ {
-			val |= uint64(versionBytes[i]) << uint(i*8)
-		}
-		return int(val), true
-	}
-	return 0, false
 }
 
 func normalizeOpaqueString(b []byte) string {
@@ -267,4 +243,19 @@ var DriverGoldenMeasurements = func(rimData RIMExtractor) ([]rim.GoldenMeasureme
 // VbiosGoldenMeasurements returns the golden measurements for the GPU/Switch device VBIOS.
 var VbiosGoldenMeasurements = func(rimData RIMExtractor) ([]rim.GoldenMeasurement, error) {
 	return rimData.Measurements("vbios", hashFunctionNamespace)
+}
+
+// OpaqueRecordExtractor is an interface for extracting opaque data records from a RIM.
+type OpaqueRecordExtractor interface {
+	OpaqueRecords() ([]rim.OpaqueRecord, error)
+}
+
+// DriverOpaqueRecords returns the opaque data records (such as MIN_SVN) for the GPU device driver.
+var DriverOpaqueRecords = func(rimData OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+	return rimData.OpaqueRecords()
+}
+
+// VbiosOpaqueRecords returns the opaque data records (such as MIN_SVN) for the GPU device VBIOS.
+var VbiosOpaqueRecords = func(rimData OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+	return rimData.OpaqueRecords()
 }

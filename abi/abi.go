@@ -427,23 +427,24 @@ var gpuOpaqueDataTypes = map[uint16]pb.OpaqueDataType{
 	255: pb.OpaqueDataType_OPAQUE_FIELD_ID_INVALID,
 }
 
-func hasNvdaodHeader(data []uint8) bool {
-	return len(data) >= NvdaodHeaderSize && string(data[:OpaqueDataHeaderMagicSize]) == OpaqueDataHeaderMagic
+func hasNVDAODContainerHeader(data []uint8) bool {
+	return len(data) >= NVDAODContainerHeaderSize && string(data[:NVDAODContainerMagicSize]) == NVDAODContainerMagic
 }
 
-func parseOpaqueDataHeader(data []uint8) (*pb.OpaqueDataFormatVersion, int, bool, error) {
-	if !hasNvdaodHeader(data) {
-		return nil, 0, false, nil
+// parseOpaqueDataHeader parses the NVDAOD container header. It returns nil if data does not start
+// with the header (legacy format).
+func parseOpaqueDataHeader(data []uint8) (*pb.OpaqueDataFormatVersion, error) {
+	if !hasNVDAODContainerHeader(data) {
+		return nil, nil
 	}
-	profile := binary.LittleEndian.Uint16(data[NvdaodHeaderProfileOffset : NvdaodHeaderProfileOffset+OpaqueDataSizeFieldSize])
-	if profile != OpaqueDataRequiredProfile {
-		return nil, 0, false, &UnsupportedOpaqueDataProfileError{Profile: profile}
+	profile := binary.LittleEndian.Uint16(data[NVDAODContainerProfileOffset : NVDAODContainerProfileOffset+NVDAODContainerProfileSize])
+	if profile != NVDAODContainerRequiredProfile {
+		return nil, &UnsupportedOpaqueDataProfileError{Profile: profile}
 	}
 	return &pb.OpaqueDataFormatVersion{
-		Major:     uint32(data[NvdaodHeaderMajorOffset]),
-		Minor:     uint32(data[NvdaodHeaderMinorOffset]),
-		HasHeader: true,
-	}, NvdaodHeaderSize, true, nil
+		Major: uint32(data[NVDAODContainerMajorOffset]),
+		Minor: uint32(data[NVDAODContainerMinorOffset]),
+	}, nil
 }
 
 func parseOpaqueDataVersionBytes(data []uint8) (uint64, error) {
@@ -461,6 +462,27 @@ func parseOpaqueDataVersionBytes(data []uint8) (uint64, error) {
 	return version, nil
 }
 
+// OpaqueDataVersion returns the major version of the GPU opaque data.
+//
+// If od has a format version (the opaque data starts with the NVDAOD container header), the
+// version is the major field of that header, and any OPAQUE_DATA_VERSION field is ignored.
+// Otherwise (legacy format) the version is the value of the OPAQUE_DATA_VERSION field, read as a
+// little-endian integer. It returns 0 if od has neither.
+//
+// It returns *IncorrectLengthError if the OPAQUE_DATA_VERSION value is longer than
+// MaxOpaqueDataVersionSize bytes.
+func OpaqueDataVersion(od *pb.OpaqueData) (uint64, error) {
+	if fv := od.GetFormatVersion(); fv != nil {
+		return uint64(fv.GetMajor()), nil
+	}
+	for _, ofd := range od.GetOpaqueFieldData() {
+		if ofd.GetDataType() == pb.OpaqueDataType_OPAQUE_FIELD_ID_OPAQUE_DATA_VERSION {
+			return parseOpaqueDataVersionBytes(ofd.GetValue())
+		}
+	}
+	return 0, nil
+}
+
 // gpuOpaqueDataParser is a parser for GPU opaque data.
 type gpuOpaqueDataParser struct{}
 
@@ -475,7 +497,7 @@ func (g *gpuOpaqueDataParser) ParseOpaqueData(b []uint8, opaqueLength int) (*pb.
 	}
 
 	data := clone(b[:opaqueLength]) // Created an independent copy to make the interface less error-prone
-	formatVersion, offset, hasValueType, err := parseOpaqueDataHeader(data)
+	formatVersion, err := parseOpaqueDataHeader(data)
 	if err != nil {
 		return nil, err
 	}
@@ -483,10 +505,16 @@ func (g *gpuOpaqueDataParser) ParseOpaqueData(b []uint8, opaqueLength int) (*pb.
 		FormatVersion: formatVersion,
 	}
 
+	// The legacy format has no container header and uses 4-byte TLV headers. The NVDAOD format
+	// has a container header, followed by fields with 6-byte TLV headers that include a value type.
+	hasValueType := formatVersion != nil
+	offset := 0
 	headerSize := OpaqueDataHeaderSize
 	if hasValueType {
-		headerSize = TypedOpaqueDataHeaderSize
+		offset = NVDAODContainerHeaderSize
+		headerSize = TypedTLVHeaderSize
 	}
+	seenDataTypes := make(map[uint16]bool)
 
 	for offset < opaqueLength {
 		if opaqueLength-offset < headerSize {
@@ -519,6 +547,13 @@ func (g *gpuOpaqueDataParser) ParseOpaqueData(b []uint8, opaqueLength int) (*pb.
 
 		value := data[offset : offset+dataSize]
 		offset += dataSize
+
+		// Reject a type ID that occurs more than once. Otherwise the result would depend on
+		// whether a reader takes the first or the last copy of the field.
+		if seenDataTypes[rawDataType] {
+			return nil, &DuplicateOpaqueDataTypeError{DataType: rawDataType}
+		}
+		seenDataTypes[rawDataType] = true
 
 		dataType := pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED
 		if odt, ok := gpuOpaqueDataTypes[rawDataType]; ok {
@@ -555,21 +590,9 @@ func (g *gpuOpaqueDataParser) ParseOpaqueData(b []uint8, opaqueLength int) (*pb.
 	}
 
 	// Resolve and validate the opaque data version.
-	// In NVDAOD format (has_header=true), the version comes from the header major field and any
-	// legacy OPAQUE_DATA_VERSION TLV entry emitted alongside the header is ignored.
-	// In legacy format (has_header=false), the version comes from the OPAQUE_DATA_VERSION TLV entry.
-	var opaqueDataVersion uint64
-	if od.GetFormatVersion().GetHasHeader() {
-		opaqueDataVersion = uint64(od.GetFormatVersion().GetMajor())
-	} else {
-		for _, ofd := range od.GetOpaqueFieldData() {
-			if ofd.GetDataType() == pb.OpaqueDataType_OPAQUE_FIELD_ID_OPAQUE_DATA_VERSION {
-				opaqueDataVersion, err = parseOpaqueDataVersionBytes(ofd.GetValue())
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
+	opaqueDataVersion, err := OpaqueDataVersion(od)
+	if err != nil {
+		return nil, err
 	}
 	if opaqueDataVersion > MaxOpaqueDataVersion {
 		return nil, &UnsupportedOpaqueDataVersionError{

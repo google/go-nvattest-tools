@@ -80,6 +80,16 @@ func (e *UnsupportedOpaqueDataProfileError) Error() string {
 	return fmt.Sprintf("unsupported opaque data profile: %d", e.Profile)
 }
 
+// DuplicateOpaqueDataTypeError is returned when GPU opaque data contains the same TLV type ID
+// more than once.
+type DuplicateOpaqueDataTypeError struct {
+	DataType uint16
+}
+
+func (e *DuplicateOpaqueDataTypeError) Error() string {
+	return fmt.Sprintf("duplicate opaque data type ID %d", e.DataType)
+}
+
 // UnsupportedOpaqueDataVersionError is returned when the opaque data version exceeds MaxOpaqueDataVersion.
 type UnsupportedOpaqueDataVersionError struct {
 	Version uint64

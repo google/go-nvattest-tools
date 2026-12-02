@@ -327,22 +327,22 @@ func gpuGoldenData(ctx context.Context, attestationReport *pb.AttestationReport,
 		return nil, nil, err
 	}
 
-	driverOpaqueRecords, err := driverRimData.OpaqueRecords()
+	driverOpaqueRecords, err := utility.DriverOpaqueRecords(driverRimData)
 	if err != nil {
 		return nil, nil, err
 	}
-	vbiosOpaqueRecords, err := vbiosRimData.OpaqueRecords()
+	vbiosOpaqueRecords, err := utility.VbiosOpaqueRecords(vbiosRimData)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	return map[RimType][]rim.GoldenMeasurement{
-			Driver: driverGolden,
-			VBios:  vbiosGolden,
-		}, map[RimType][]rim.OpaqueRecord{
-			Driver: driverOpaqueRecords,
-			VBios:  vbiosOpaqueRecords,
-		}, nil
+		Driver: driverGolden,
+		VBios:  vbiosGolden,
+	}, map[RimType][]rim.OpaqueRecord{
+		Driver: driverOpaqueRecords,
+		VBios:  vbiosOpaqueRecords,
+	}, nil
 }
 
 func switchGoldenMeasurements(ctx context.Context, attestationReport *pb.AttestationReport, opts Options) (map[RimType][]rim.GoldenMeasurement, error) {
