@@ -1042,3 +1042,130 @@ func TestOpaqueRecordsIndexRange(t *testing.T) {
 		})
 	}
 }
+
+// TestOpaqueRecordsBooleanAttributes checks that OpaqueRecords reads the active attribute in the
+// same way as Measurements, and that it rejects attribute values that are not booleans.
+func TestOpaqueRecordsBooleanAttributes(t *testing.T) {
+	const rimFormat = `<SoftwareIdentity xmlns:ns2="http://www.w3.org/2001/04/xmlenc#sha384" xmlns:ns3="https://docs.nvidia.com/attestation/specs/latest/opaque-data.html"><Payload>%s</Payload></SoftwareIdentity>`
+
+	activeCases := []struct {
+		active     string
+		wantActive bool
+	}{
+		{active: "True", wantActive: true},
+		{active: "true", wantActive: true},
+		{active: "TRUE", wantActive: true},
+		{active: "T", wantActive: true},
+		{active: "t", wantActive: true},
+		{active: "1", wantActive: true},
+		{active: "False", wantActive: false},
+		{active: "false", wantActive: false},
+		{active: "FALSE", wantActive: false},
+		{active: "F", wantActive: false},
+		{active: "f", wantActive: false},
+		{active: "0", wantActive: false},
+	}
+	for _, tc := range activeCases {
+		t.Run("active_"+tc.active, func(t *testing.T) {
+			d := parseTestRIMXML(t, fmt.Sprintf(rimFormat, fmt.Sprintf(`
+				<Resource index="0" active=%q alternatives="1" size="1" name="Meas_0" ns2:Hash0="00"/>
+				<Resource index="4133" active=%q name="FSP_UCODE_SVN" ns3:minSvn="3"/>`, tc.active, tc.active)))
+
+			measurements, err := d.Measurements("driver", hashFunctionNamespaceURI)
+			if err != nil {
+				t.Fatalf("Measurements() unexpected error: %v", err)
+			}
+			if len(measurements) != 1 || measurements[0].Active != tc.wantActive {
+				t.Errorf("Measurements() = %+v, want one measurement with Active = %t", measurements, tc.wantActive)
+			}
+
+			got, err := d.OpaqueRecords()
+			if err != nil {
+				t.Fatalf("OpaqueRecords() unexpected error: %v", err)
+			}
+			var want []OpaqueRecord
+			if tc.wantActive {
+				want = []OpaqueRecord{{TypeID: 37, Name: "FSP_UCODE_SVN", MinSVN: 3}}
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("OpaqueRecords() diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("no_active_attribute_is_skipped", func(t *testing.T) {
+		d := parseTestRIMXML(t, fmt.Sprintf(rimFormat, `<Resource index="4133" name="FSP_UCODE_SVN" ns3:minSvn="3"/>`))
+		got, err := d.OpaqueRecords()
+		if err != nil {
+			t.Fatalf("OpaqueRecords() unexpected error: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("OpaqueRecords() = %+v, want no records", got)
+		}
+	})
+
+	includeCases := []struct {
+		include     string
+		wantInclude bool
+	}{
+		{include: "True", wantInclude: true},
+		{include: "true", wantInclude: true},
+		{include: "TRUE", wantInclude: true},
+		{include: "1", wantInclude: true},
+		{include: "False", wantInclude: false},
+		{include: "false", wantInclude: false},
+		{include: "0", wantInclude: false},
+	}
+	for _, tc := range includeCases {
+		t.Run("include_in_result_"+tc.include, func(t *testing.T) {
+			d := parseTestRIMXML(t, fmt.Sprintf(rimFormat, fmt.Sprintf(`<Resource index="4133" active="True" name="FSP_UCODE_SVN" ns3:minSvn="3" ns3:includeInResult=%q/>`, tc.include)))
+			got, err := d.OpaqueRecords()
+			if err != nil {
+				t.Fatalf("OpaqueRecords() unexpected error: %v", err)
+			}
+			want := []OpaqueRecord{{TypeID: 37, Name: "FSP_UCODE_SVN", MinSVN: 3, IncludeInResult: tc.wantInclude}}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("OpaqueRecords() diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	errorCases := []struct {
+		name       string
+		resourceEl string
+		wantErrMsg string
+	}{
+		{
+			name:       "active_not_a_boolean",
+			resourceEl: `<Resource index="4133" active="yes" name="FSP_UCODE_SVN" ns3:minSvn="3"/>`,
+			wantErrMsg: "invalid active attribute",
+		},
+		{
+			name:       "active_empty",
+			resourceEl: `<Resource index="4133" active="" name="FSP_UCODE_SVN" ns3:minSvn="3"/>`,
+			wantErrMsg: "invalid active attribute",
+		},
+		{
+			name:       "include_in_result_not_a_boolean",
+			resourceEl: `<Resource index="4133" active="True" name="FSP_UCODE_SVN" ns3:minSvn="3" ns3:includeInResult="yes"/>`,
+			wantErrMsg: "invalid ns3:includeInResult",
+		},
+		{
+			name:       "include_in_result_empty",
+			resourceEl: `<Resource index="4133" active="True" name="FSP_UCODE_SVN" ns3:minSvn="3" ns3:includeInResult=""/>`,
+			wantErrMsg: "invalid ns3:includeInResult",
+		},
+	}
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := parseTestRIMXML(t, fmt.Sprintf(rimFormat, tc.resourceEl))
+			got, err := d.OpaqueRecords()
+			if !errors.Is(err, ErrRimSchemaValidationFailed) {
+				t.Fatalf("OpaqueRecords() = %+v, %v; want error %v", got, err, ErrRimSchemaValidationFailed)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrMsg) {
+				t.Errorf("OpaqueRecords() err = %q, want substring %q", err.Error(), tc.wantErrMsg)
+			}
+		})
+	}
+}

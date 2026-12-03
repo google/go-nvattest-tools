@@ -423,18 +423,21 @@ func (d *Data) Measurements(rimName, hashFunctionNamespace string) ([]GoldenMeas
 // applies to the opaque data field of the attestation report with type ID
 // index - OpaqueDataRIMIndexBase, which is the TypeID of the returned record. Elements with a
 // smaller index are measurements (see Measurements), and elements without an index are skipped.
-// Records whose active attribute is not "true" or "True" are skipped.
+// The active attribute is a boolean in the format that strconv.ParseBool accepts (for example
+// "True", "true" or "1"). Records that are not active, or that have no active attribute, are
+// skipped.
 //
 // Each active record must have a non-empty name attribute and an ns3:minSvn attribute (in the
 // OpaqueDataNamespace namespace) that holds an unsigned decimal integer. The ns3:includeInResult
-// attribute is optional.
+// attribute is optional. If it is present, it must be a boolean in the same format as active.
 //
 // OpaqueRecords returns an error that wraps:
 //   - ErrRootElementNil if the RIM has no root element.
 //   - ErrElementNotFound if the RIM has no Payload element.
 //   - ErrRimSchemaValidationFailed if an index is not an integer or is greater than
-//     OpaqueDataRIMIndexMax, or if an active record has no name, or has a missing or invalid
-//     ns3:minSvn.
+//     OpaqueDataRIMIndexMax, if the active attribute of a record is not a boolean, or if an active
+//     record has no name, a missing or invalid ns3:minSvn, or an ns3:includeInResult that is not a
+//     boolean.
 func (d *Data) OpaqueRecords() ([]OpaqueRecord, error) {
 	if d == nil || d.root == nil {
 		return nil, fmt.Errorf("%w", ErrRootElementNil)
@@ -461,14 +464,20 @@ func (d *Data) OpaqueRecords() ([]OpaqueRecord, error) {
 			return nil, fmt.Errorf("%w: opaque data RIM record index %d exceeds max supported %d", ErrRimSchemaValidationFailed, index, OpaqueDataRIMIndexMax)
 		}
 
+		// Parse active in the same way as Measurements, so that a record and a measurement with
+		// the same attribute value are either both active or both inactive.
 		activeStr := child.SelectAttrValue("active", "false")
-		if activeStr != "True" && activeStr != "true" {
+		active, err := strconv.ParseBool(activeStr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: opaque data RIM record at index %d has invalid active attribute %q: %v", ErrRimSchemaValidationFailed, index, activeStr, err)
+		}
+		if !active {
 			continue
 		}
 
 		var minSvnStr string
 		var hasMinSvn bool
-		var includeStr string
+		var includeInResult bool
 		for _, attr := range child.Attr {
 			if attr.NamespaceURI() == OpaqueDataNamespace {
 				switch attr.Key {
@@ -476,7 +485,10 @@ func (d *Data) OpaqueRecords() ([]OpaqueRecord, error) {
 					minSvnStr = attr.Value
 					hasMinSvn = true
 				case "includeInResult":
-					includeStr = attr.Value
+					includeInResult, err = strconv.ParseBool(attr.Value)
+					if err != nil {
+						return nil, fmt.Errorf("%w: opaque data RIM record at index %d has invalid ns3:includeInResult %q: %v", ErrRimSchemaValidationFailed, index, attr.Value, err)
+					}
 				}
 			}
 		}
@@ -497,7 +509,7 @@ func (d *Data) OpaqueRecords() ([]OpaqueRecord, error) {
 			TypeID:          uint16(index - OpaqueDataRIMIndexBase),
 			Name:            name,
 			MinSVN:          minSvn,
-			IncludeInResult: includeStr == "True",
+			IncludeInResult: includeInResult,
 		})
 	}
 	return records, nil
