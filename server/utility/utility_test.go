@@ -71,6 +71,13 @@ func TestFormatVbiosVersionError(t *testing.T) {
 	}
 }
 
+func TestFormatVbiosVersionInvalidLengthError(t *testing.T) {
+	_, err := FormatVbiosVersion([]byte{0x01}, abi.GPU)
+	if !errors.Is(err, ErrInvalidVBIOSVersion) {
+		t.Errorf("FormatVbiosVersion([]byte{0x01}, abi.GPU) error = %v, want %v", err, ErrInvalidVBIOSVersion)
+	}
+}
+
 func TestFormatVbiosVersionUnsupportedModeErrorType(t *testing.T) {
 	mode := abi.AttestationType(99)
 	_, err := FormatVbiosVersion([]byte{0x01, 0x02}, mode)
