@@ -1042,6 +1042,30 @@ func TestDoOpaqueRecordsMatch(t *testing.T) {
 			},
 		},
 		{
+			name: "value_longer_than_two_bytes_fails",
+			driverOpaque: []rim.OpaqueRecord{
+				{TypeID: 37, Name: "FSP_UCODE_SVN", MinSVN: 1, IncludeInResult: true},
+			},
+			reportFields: []*pb.OpaqueFieldData{
+				{
+					RawDataType: 37,
+					ValueType:   abi.MinSvnOpaqueValueType,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0x05, 0x00, 0x00}},
+				},
+			},
+			wantErr: &MismatchedOpaqueRecordsError{
+				mismatchedRecords: []mismatchedOpaqueRecord{
+					{
+						typeID:       37,
+						name:         "FSP_UCODE_SVN",
+						expectedSvn:  1,
+						runtimeValue: []byte{0x05, 0x00, 0x00},
+						reason:       "unexpected value length 3 (want 2)",
+					},
+				},
+			},
+		},
+		{
 			name: "conflicting_type_id_between_driver_and_vbios",
 			driverOpaque: []rim.OpaqueRecord{
 				{TypeID: 37, Name: "FSP_UCODE_SVN", MinSVN: 1},
@@ -1250,13 +1274,6 @@ func TestAttestationReportOpaqueRecordsFromRIM(t *testing.T) {
 			}
 			utility.VbiosGoldenMeasurements = func(utility.RIMExtractor) ([]rim.GoldenMeasurement, error) {
 				return goldenMeasurement(blocks[1]), nil
-			}
-			// Other tests in this package replace these functions and do not restore them.
-			utility.DriverOpaqueRecords = func(rimData utility.OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
-				return rimData.OpaqueRecords()
-			}
-			utility.VbiosOpaqueRecords = func(rimData utility.OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
-				return rimData.OpaqueRecords()
 			}
 
 			got := AttestationReport(context.Background(), rawReport, Options{

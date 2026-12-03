@@ -466,8 +466,8 @@ func parseOpaqueDataVersionBytes(data []uint8) (uint64, error) {
 //
 // If od has a format version (the opaque data starts with the NVDAOD container header), the
 // version is the major field of that header, and any OPAQUE_DATA_VERSION field is ignored.
-// Otherwise (legacy format) the version is the value of the OPAQUE_DATA_VERSION field, read as a
-// little-endian integer. It returns 0 if od has neither.
+// Otherwise (legacy format) the version is the value of the first OPAQUE_DATA_VERSION field, read
+// as a little-endian integer. It returns 0 if od has neither.
 //
 // It returns *IncorrectLengthError if the OPAQUE_DATA_VERSION value is longer than
 // MaxOpaqueDataVersionSize bytes.
