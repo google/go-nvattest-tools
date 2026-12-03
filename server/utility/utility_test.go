@@ -629,6 +629,27 @@ func createAttestationReport(version string, featureFlagByte byte) *pb.Attestati
 	}
 }
 
+func createNvdaodAttestationReport(major uint32, featureFlagByte byte) *pb.AttestationReport {
+	var fields []*pb.OpaqueFieldData
+	if featureFlagByte != 255 {
+		fields = append(fields, &pb.OpaqueFieldData{
+			DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+			Data:     &pb.OpaqueFieldData_Value{Value: []byte{featureFlagByte, 0}},
+		})
+	}
+	return &pb.AttestationReport{
+		SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
+			OpaqueData: &pb.OpaqueData{
+				FormatVersion: &pb.OpaqueDataFormatVersion{
+					Major: major,
+					Minor: 0,
+				},
+				OpaqueFieldData: fields,
+			},
+		},
+	}
+}
+
 // makeQuote is a test helper to create a GpuAttestationQuote with n GPUs.
 func makeQuote(reports []*pb.AttestationReport) *pb.GpuAttestationQuote {
 	infos := make([]*pb.GpuInfo, len(reports))
@@ -643,6 +664,12 @@ func makeQuote(reports []*pb.AttestationReport) *pb.GpuAttestationQuote {
 
 func TestValidateModes(t *testing.T) {
 	const noFeatureFlag = 255
+	// The OPAQUE_DATA_VERSION field of a legacy report is a little-endian integer.
+	const (
+		version0 = "\x00\x00"
+		version1 = "\x01\x00"
+		version2 = "\x02\x00"
+	)
 
 	tests := []struct {
 		name         string
@@ -658,14 +685,14 @@ func TestValidateModes(t *testing.T) {
 		},
 		{
 			name:         "one_gpu_mpt",
-			reports:      []*pb.AttestationReport{createAttestationReport("1", 1)}, // MPT
+			reports:      []*pb.AttestationReport{createAttestationReport(version1, 1)}, // MPT
 			expectedMode: abi.MPTMode,
 		},
 		{
 			name: "multiple_gpus_all_mpt",
 			reports: []*pb.AttestationReport{
-				createAttestationReport("1", 1), // MPT
-				createAttestationReport("1", 1), // MPT
+				createAttestationReport(version1, 1), // MPT
+				createAttestationReport(version1, 1), // MPT
 			},
 			expectedMode: abi.MPTMode,
 		},
@@ -680,46 +707,97 @@ func TestValidateModes(t *testing.T) {
 		{
 			name: "multiple_gpus_all_ppcie",
 			reports: []*pb.AttestationReport{
-				createAttestationReport("1", 2), // PPCIE
-				createAttestationReport("1", 2), // PPCIE
+				createAttestationReport(version1, 2), // PPCIE
+				createAttestationReport(version1, 2), // PPCIE
 			},
 			expectedMode: abi.PPCIEMode,
 		},
 		{
 			name: "mismatch_gpu_mode",
 			reports: []*pb.AttestationReport{
-				createAttestationReport("1", 1), // MPT
-				createAttestationReport("1", 0), // SPT
+				createAttestationReport(version1, 1), // MPT
+				createAttestationReport(version1, 0), // SPT
 			},
 			expectedMode: abi.MPTMode,
 			wantErr:      true,
 		},
 		{
+			name: "mismatch_gpu_mode_no_version_skipped",
+			reports: []*pb.AttestationReport{
+				createAttestationReport("", 1), // MPT
+				createAttestationReport("", 0), // SPT
+			},
+			expectedMode: abi.MPTMode,
+		},
+		{
 			name: "mismatch_gpu_mode_version_0_skipped",
 			reports: []*pb.AttestationReport{
-				createAttestationReport("0.1", 1), // MPT
-				createAttestationReport("0.1", 0), // SPT
+				createAttestationReport(version0, 1), // MPT
+				createAttestationReport(version0, 0), // SPT
 			},
 			expectedMode: abi.MPTMode,
 		},
 		{
 			name: "mismatch_gpu_mode_version_1_not_skipped",
 			reports: []*pb.AttestationReport{
-				createAttestationReport("1.0", 1), // MPT
-				createAttestationReport("1.0", 0), // SPT
+				createAttestationReport(version1, 1), // MPT
+				createAttestationReport(version1, 0), // SPT
 			},
 			expectedMode: abi.MPTMode,
 			wantErr:      true, // error is not skipped
 		},
 		{
+			name: "mismatch_gpu_mode_version_2_not_skipped",
+			reports: []*pb.AttestationReport{
+				createAttestationReport(version2, 1), // MPT
+				createAttestationReport(version2, 0), // SPT
+			},
+			expectedMode: abi.MPTMode,
+			wantErr:      true, // error is not skipped
+		},
+		{
+			name: "version_too_long",
+			reports: []*pb.AttestationReport{
+				createAttestationReport("\x01\x00\x00\x00\x00\x00\x00\x00\x00", 1), // MPT
+				createAttestationReport("\x01\x00\x00\x00\x00\x00\x00\x00\x00", 1), // MPT
+			},
+			expectedMode: abi.MPTMode,
+			wantErr:      true,
+		},
+		{
 			name: "parsing_error",
 			reports: []*pb.AttestationReport{
-				createAttestationReport("1", 1),
-				createAttestationReport("1", 1),
+				createAttestationReport(version1, 1),
+				createAttestationReport(version1, 1),
 			},
 			parseErr:     errors.New("parsing failed"),
 			expectedMode: abi.MPTMode,
 			wantErr:      true,
+		},
+		{
+			name: "nvdaod_header_v2_all_mpt",
+			reports: []*pb.AttestationReport{
+				createNvdaodAttestationReport(2, 1), // MPT
+				createNvdaodAttestationReport(2, 1), // MPT
+			},
+			expectedMode: abi.MPTMode,
+		},
+		{
+			name: "nvdaod_header_v2_mismatch_mode",
+			reports: []*pb.AttestationReport{
+				createNvdaodAttestationReport(2, 1), // MPT
+				createNvdaodAttestationReport(2, 0), // SPT
+			},
+			expectedMode: abi.MPTMode,
+			wantErr:      true,
+		},
+		{
+			name: "nvdaod_header_v0_mismatch_mode_skipped",
+			reports: []*pb.AttestationReport{
+				createNvdaodAttestationReport(0, 1), // MPT
+				createNvdaodAttestationReport(0, 0), // SPT
+			},
+			expectedMode: abi.MPTMode,
 		},
 	}
 
@@ -729,6 +807,8 @@ func TestValidateModes(t *testing.T) {
 			quote := makeQuote(tc.reports)
 
 			// 2. Override parseAttestationReport function
+			origParseAttestationReport := parseAttestationReport
+			t.Cleanup(func() { parseAttestationReport = origParseAttestationReport })
 			parseAttestationReport = func(reportBytes []byte, _ abi.AttestationType) (*pb.AttestationReport, error) {
 				if tc.parseErr != nil {
 					return nil, tc.parseErr
@@ -754,6 +834,113 @@ func TestValidateModes(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Errorf("ValidateModes() got error = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// TestValidateModesRealReports calls ValidateModes with real attestation reports and the real
+// report parser, so that the opaque data version comes from real opaque data.
+func TestValidateModesRealReports(t *testing.T) {
+	origParseAttestationReport := parseAttestationReport
+	t.Cleanup(func() { parseAttestationReport = origParseAttestationReport })
+	parseAttestationReport = abi.RawAttestationReportToProto
+
+	mptQuote := testdata.MptAttestationDataSet.GpuAttestationQuote
+	if len(mptQuote.GetGpuInfos()) < 2 {
+		t.Fatalf("MptAttestationDataSet has %d GPUs, want at least 2 (ValidateModes skips smaller quotes)", len(mptQuote.GetGpuInfos()))
+	}
+	// A quote of two GPUs that send the NVDAOD opaque data format. Both are in SPT mode.
+	nvdaodQuote := &pb.GpuAttestationQuote{GpuInfos: []*pb.GpuInfo{
+		{Uuid: "gpu-0", AttestationReport: testdata.NvdaodGpuAttestationReport},
+		{Uuid: "gpu-1", AttestationReport: testdata.NvdaodGpuAttestationReport},
+	}}
+
+	tests := []struct {
+		name         string
+		quote        *pb.GpuAttestationQuote
+		expectedMode string
+		wantErr      string
+	}{
+		{
+			// The MPT reports use the legacy opaque data format, with the binary
+			// OPAQUE_DATA_VERSION value 1.
+			name:         "legacy_mpt_reports_expect_mpt",
+			quote:        mptQuote,
+			expectedMode: abi.MPTMode,
+		},
+		{
+			name:         "legacy_mpt_reports_expect_spt",
+			quote:        mptQuote,
+			expectedMode: abi.SPTMode,
+			wantErr:      `is not in SPT mode (found "MPT")`,
+		},
+		{
+			name:         "nvdaod_spt_reports_expect_spt",
+			quote:        nvdaodQuote,
+			expectedMode: abi.SPTMode,
+		},
+		{
+			name:         "nvdaod_spt_reports_expect_mpt",
+			quote:        nvdaodQuote,
+			expectedMode: abi.MPTMode,
+			wantErr:      `is not in MPT mode (found "SPT")`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateModes(tc.quote, tc.expectedMode)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("ValidateModes() got error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("ValidateModes() got error = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+type mockRimDataForOpaqueRecords struct {
+	records []rim.OpaqueRecord
+	err     error
+}
+
+func (m *mockRimDataForOpaqueRecords) OpaqueRecords() ([]rim.OpaqueRecord, error) {
+	return m.records, m.err
+}
+
+func TestOpaqueRecords(t *testing.T) {
+	records := []rim.OpaqueRecord{{TypeID: 37, Name: "FSP_UCODE_SVN", MinSVN: 3, IncludeInResult: true}}
+	extractErr := errors.New("opaque records error")
+
+	funcs := []struct {
+		name string
+		fn   func(OpaqueRecordExtractor) ([]rim.OpaqueRecord, error)
+	}{
+		{name: "DriverOpaqueRecords", fn: DriverOpaqueRecords},
+		{name: "VbiosOpaqueRecords", fn: VbiosOpaqueRecords},
+	}
+	for _, f := range funcs {
+		t.Run(f.name+"/success", func(t *testing.T) {
+			got, err := f.fn(&mockRimDataForOpaqueRecords{records: records})
+			if err != nil {
+				t.Fatalf("%s() unexpected error: %v", f.name, err)
+			}
+			if len(got) != 1 || got[0] != records[0] {
+				t.Errorf("%s() = %+v, want %+v", f.name, got, records)
+			}
+		})
+		t.Run(f.name+"/failure", func(t *testing.T) {
+			if _, err := f.fn(&mockRimDataForOpaqueRecords{err: extractErr}); !errors.Is(err, extractErr) {
+				t.Errorf("%s() error = %v, want %v", f.name, err, extractErr)
+			}
+		})
+		t.Run(f.name+"/rim_without_root", func(t *testing.T) {
+			if _, err := f.fn(&rim.Data{}); !errors.Is(err, rim.ErrRootElementNil) {
+				t.Errorf("%s() error = %v, want %v", f.name, err, rim.ErrRootElementNil)
 			}
 		})
 	}

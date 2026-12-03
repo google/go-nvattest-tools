@@ -17,6 +17,18 @@ func ExtractOpaqueValue(opaqueFieldDataList []*pb.OpaqueFieldData, dataType pb.O
 	return nil
 }
 
+// ExtractOpaqueFieldByRawType returns the first OpaqueFieldData whose RawDataType equals
+// rawDataType, or nil if there is none. The attestation report parsers set RawDataType on every
+// field.
+func ExtractOpaqueFieldByRawType(opaqueFieldDataList []*pb.OpaqueFieldData, rawDataType uint16) *pb.OpaqueFieldData {
+	for _, fieldData := range opaqueFieldDataList {
+		if fieldData.GetRawDataType() == uint32(rawDataType) {
+			return fieldData
+		}
+	}
+	return nil
+}
+
 // clone makes a deep copy of a byte slice.
 func clone(b []byte) []byte {
 	result := make([]byte, len(b))

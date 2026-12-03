@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/google/go-nvattest-tools/abi"
@@ -35,14 +34,11 @@ func ValidateModes(quote *pb.GpuAttestationQuote, expectedMode string) error {
 
 		// 1.1 Skip if the version is not available or is less than 1. Older opaque data versions
 		// do not contain the feature flags required to determine the attestation mode.
-		versionBytes := abi.ExtractOpaqueValue(report.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData(), pb.OpaqueDataType_OPAQUE_FIELD_ID_OPAQUE_DATA_VERSION)
-		if len(versionBytes) < 1 {
-			continue
+		version, err := abi.OpaqueDataVersion(report.GetSpdmMeasurementResponse().GetOpaqueData())
+		if err != nil {
+			return fmt.Errorf("failed to get opaque data version for GPU %v: %w", gpuInfo.GetUuid(), err)
 		}
-		versionStr := string(versionBytes)
-		parts := strings.Split(versionStr, ".")
-		major, err := strconv.Atoi(parts[0])
-		if err != nil || major < 1 {
+		if version < 1 {
 			continue
 		}
 
@@ -251,4 +247,19 @@ var DriverGoldenMeasurements = func(rimData RIMExtractor) ([]rim.GoldenMeasureme
 // VbiosGoldenMeasurements returns the golden measurements for the GPU/Switch device VBIOS.
 var VbiosGoldenMeasurements = func(rimData RIMExtractor) ([]rim.GoldenMeasurement, error) {
 	return rimData.Measurements("vbios", hashFunctionNamespace)
+}
+
+// OpaqueRecordExtractor is an interface for extracting opaque data records from a RIM.
+type OpaqueRecordExtractor interface {
+	OpaqueRecords() ([]rim.OpaqueRecord, error)
+}
+
+// DriverOpaqueRecords returns the opaque data records (such as MIN_SVN) for the GPU device driver.
+var DriverOpaqueRecords = func(rimData OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+	return rimData.OpaqueRecords()
+}
+
+// VbiosOpaqueRecords returns the opaque data records (such as MIN_SVN) for the GPU device VBIOS.
+var VbiosOpaqueRecords = func(rimData OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+	return rimData.OpaqueRecords()
 }

@@ -71,11 +71,53 @@ const (
 	// OpaqueDataTypeFieldSize is the size (in bytes) of the opaque data type field in the opaque data.
 	OpaqueDataTypeFieldSize = 2
 
+	// OpaqueDataValueTypeFieldSize is the size (in bytes) of the opaque data value type field in the NVDAOD opaque data.
+	OpaqueDataValueTypeFieldSize = 2
+
 	// OpaqueDataSizeFieldSize is the size (in bytes) of the opaque data size field in the opaque data.
 	OpaqueDataSizeFieldSize = 2
 
-	// OpaqueDataHeaderSize is the size (in bytes) of the header fields in an opaque data field.
+	// OpaqueDataHeaderSize is the size (in bytes) of the header fields in a legacy opaque data field.
 	OpaqueDataHeaderSize = OpaqueDataTypeFieldSize + OpaqueDataSizeFieldSize
+
+	// TypedTLVHeaderSize is the size (in bytes) of the per-field TLV header (type, value type, size)
+	// in NVDAOD opaque data. Do not confuse it with NVDAODContainerHeaderSize, which is the size of
+	// the header that precedes all TLV fields.
+	TypedTLVHeaderSize = OpaqueDataTypeFieldSize + OpaqueDataValueTypeFieldSize + OpaqueDataSizeFieldSize
+
+	// NVDAODContainerMagic is the 6-byte magic prefix of the SPDM Opaque Data v2 container header.
+	NVDAODContainerMagic = "NVDAOD"
+
+	// NVDAODContainerMagicSize is the size (in bytes) of the NVDAOD magic prefix.
+	NVDAODContainerMagicSize = 6
+
+	// NVDAODContainerHeaderSize is the size (in bytes) of the NVDAOD container header that precedes
+	// the typed TLV fields.
+	NVDAODContainerHeaderSize = 12
+
+	// NVDAODContainerProfileOffset is the byte offset of the uint16 profile field in the NVDAOD container header.
+	NVDAODContainerProfileOffset = 6
+
+	// NVDAODContainerProfileSize is the size (in bytes) of the profile field in the NVDAOD container header.
+	NVDAODContainerProfileSize = 2
+
+	// NVDAODContainerMajorOffset is the byte offset of the uint8 major version field in the NVDAOD container header.
+	NVDAODContainerMajorOffset = 8
+
+	// NVDAODContainerMinorOffset is the byte offset of the uint8 minor version field in the NVDAOD container header.
+	NVDAODContainerMinorOffset = 9
+
+	// NVDAODContainerRequiredProfile is the only supported profile value in the NVDAOD container header.
+	NVDAODContainerRequiredProfile = 0
+
+	// MaxOpaqueDataVersionSize is the maximum size (in bytes) of the legacy opaque data version field.
+	MaxOpaqueDataVersionSize = 8
+
+	// MaxOpaqueDataVersion is the maximum supported opaque data major version.
+	MaxOpaqueDataVersion = 2
+
+	// MinSvnOpaqueValueType is the rmDataValueType for MIN_SVN opaque fields in NVDAOD format.
+	MinSvnOpaqueValueType = 0x87
 
 	// OpaquePdiDataSizeFieldSize is the size (in bytes) of the opaque switch pdis data size field in the opaque data.
 	OpaquePdiDataSizeFieldSize = 8
