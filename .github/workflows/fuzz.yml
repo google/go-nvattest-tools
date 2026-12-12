@@ -14,6 +14,8 @@ jobs:
         include:
           - pkg: ./abi
             target: FuzzRawAttestationReportToProto
+          - pkg: ./server/utility
+            target: FuzzFormatVbiosVersion
           - pkg: ./server/verify
             target: FuzzParsePEMCertificateChain
     steps:
