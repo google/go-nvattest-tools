@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
+	etree "github.com/beevik/etree"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	etree "github.com/beevik/etree"
-	testdata "github.com/google/go-nvattest-tools/testing/testdata"
 	testHelper "github.com/google/go-nvattest-tools/testing"
+	testdata "github.com/google/go-nvattest-tools/testing/testdata"
 )
 
 const hashFunctionNamespaceURI = "http://www.w3.org/2001/04/xmlenc#sha384"
@@ -755,7 +755,7 @@ func TestVerifyXMLSignature(t *testing.T) {
 		wantErrMsg string
 	}{
 		{
-			name: "success_valid_signature",
+			name:     "success_valid_signature",
 			rootCert: testdata.TestValidRootCert,
 			getRoot: func(t *testing.T) *etree.Element {
 				return testHelper.ParseXML(t, "rim/valid_signed_xml.xml")
@@ -1041,4 +1041,42 @@ func TestOpaqueRecordsIndexRange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMeasurementsEdgeCases(t *testing.T) {
+	t.Run("nil_data_and_nil_root", func(t *testing.T) {
+		var nilData *Data
+		if _, err := nilData.Measurements("driver", hashFunctionNamespaceURI); !errors.Is(err, ErrRootElementNil) {
+			t.Errorf("(*Data)(nil).Measurements() err = %v, want %v", err, ErrRootElementNil)
+		}
+		if _, err := (&Data{}).Measurements("driver", hashFunctionNamespaceURI); !errors.Is(err, ErrRootElementNil) {
+			t.Errorf("(&Data{}).Measurements() err = %v, want %v", err, ErrRootElementNil)
+		}
+	})
+
+	t.Run("negative_alternatives_returns_error_without_panic", func(t *testing.T) {
+		d := parseTestRIMXML(t, `<SoftwareIdentity><Payload><Resource index="0" active="True" alternatives="-1" size="48" name="M0"/></Payload></SoftwareIdentity>`)
+		if _, err := d.Measurements("driver", hashFunctionNamespaceURI); !errors.Is(err, ErrRimSchemaValidationFailed) {
+			t.Errorf("Measurements() with negative alternatives err = %v, want %v", err, ErrRimSchemaValidationFailed)
+		}
+	})
+
+	t.Run("zero_alternatives_produces_empty_values", func(t *testing.T) {
+		d := parseTestRIMXML(t, `<SoftwareIdentity><Payload><Resource index="0" active="True" alternatives="0" size="48" name="M0"/></Payload></SoftwareIdentity>`)
+		ms, err := d.Measurements("driver", hashFunctionNamespaceURI)
+		if err != nil {
+			t.Fatalf("Measurements() with zero alternatives unexpected error: %v", err)
+		}
+		if len(ms) != 1 || len(ms[0].Values) != 0 || ms[0].Alternatives != 0 {
+			t.Errorf("Measurements() with zero alternatives = %+v, want 1 measurement with 0 values", ms)
+		}
+	})
+
+	t.Run("huge_alternatives_does_not_oom_and_returns_missing_hash", func(t *testing.T) {
+		d := parseTestRIMXML(t, `<SoftwareIdentity><Payload><Resource index="0" active="True" alternatives="1000000000" size="48" name="M0"/></Payload></SoftwareIdentity>`)
+		_, err := d.Measurements("driver", hashFunctionNamespaceURI)
+		if err == nil || !strings.Contains(err.Error(), `attribute "Hash0"`) {
+			t.Errorf("Measurements() with huge alternatives err = %v, want missing Hash0 error", err)
+		}
+	})
 }

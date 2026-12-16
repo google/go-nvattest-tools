@@ -57,10 +57,10 @@ func ValidateSystemTopology(ctx context.Context, gpuAttestationReports []*nvatte
 // It orchestrates calls to the verify and validate packages for each device.
 func VerifySystemQuotes(ctx context.Context, gpuQuote *nvattestpb.GpuAttestationQuote, switchQuote *nvattestpb.SwitchAttestationQuote, opts Options) (*nvattestpb.GpuQuoteState, *nvattestpb.SwitchQuoteState, error) {
 	if opts.verifyGpuInfoFn == nil {
-		opts.verifyGpuInfoFn = verify.GpuInfo
+		opts.verifyGpuInfoFn = verify.GpuInfoWithRIMs
 	}
 	if opts.verifySwitchInfoFn == nil {
-		opts.verifySwitchInfoFn = verify.SwitchInfo
+		opts.verifySwitchInfoFn = verify.SwitchInfoWithRIMs
 	}
 	if opts.validateAttestationReportFn == nil {
 		opts.validateAttestationReportFn = validate.AttestationReport
@@ -83,19 +83,29 @@ func VerifySystemQuotes(ctx context.Context, gpuQuote *nvattestpb.GpuAttestation
 	}
 
 	for _, gpuInfo := range gpuQuote.GetGpuInfos() {
-		gpuInfoState, err := opts.verifyGpuInfoFn(ctx, gpuInfo, opts.VerificationOpts)
+		gpuInfoState, verifiedRIMs, err := opts.verifyGpuInfoFn(ctx, gpuInfo, opts.VerificationOpts)
 		if err != nil {
 			allErrs = append(allErrs, fmt.Errorf("GPU UUID %q: %w", gpuInfo.GetUuid(), err))
 			continue
 		}
 
-		// Set the driver and VBIOS versions based on the GPU info.
-		opts.GPUValidationOpts.DriverVersion = gpuInfo.GetDriverVersion()
-		opts.GPUValidationOpts.VBiosVersion = gpuInfo.GetVbiosVersion()
-		err = opts.validateAttestationReportFn(ctx, gpuInfo.GetAttestationReport(), opts.GPUValidationOpts)
+		// Set the driver and VBIOS versions and pass the verified RIMs for this GPU.
+		gpuValOpts := opts.GPUValidationOpts
+		gpuValOpts.DriverVersion = gpuInfo.GetDriverVersion()
+		gpuValOpts.VBiosVersion = gpuInfo.GetVbiosVersion()
+		if !opts.VerificationOpts.DisableRIMCheck {
+			if verifiedRIMs != nil {
+				gpuValOpts.VerifiedDriverRIM = verifiedRIMs.Driver
+				gpuValOpts.VerifiedVbiosRIM = verifiedRIMs.Vbios
+			} else {
+				gpuValOpts.VerifiedDriverRIM = nil
+				gpuValOpts.VerifiedVbiosRIM = nil
+			}
+		}
+		err = opts.validateAttestationReportFn(ctx, gpuInfo.GetAttestationReport(), gpuValOpts)
 		if err != nil {
 			allErrs = append(allErrs, fmt.Errorf("GPU UUID %q: %w", gpuInfo.GetUuid(), err))
-		} else if !opts.GPUValidationOpts.DisableRefCheck {
+		} else if !gpuValOpts.DisableRefCheck {
 			// This block only executes if validateAttestationReport succeeds. If reference check is
 			// enabled, success implies that reference measurements matched.
 			gpuInfoState.MeasurementsMatched = true
@@ -104,19 +114,23 @@ func VerifySystemQuotes(ctx context.Context, gpuQuote *nvattestpb.GpuAttestation
 	}
 
 	for _, switchInfo := range switchQuote.GetSwitchInfos() {
-		switchInfoState, err := opts.verifySwitchInfoFn(ctx, switchInfo, opts.VerificationOpts)
+		switchInfoState, verifiedSwitchRIM, err := opts.verifySwitchInfoFn(ctx, switchInfo, opts.VerificationOpts)
 		if err != nil {
 			allErrs = append(allErrs, fmt.Errorf("switch UUID %q: %w", switchInfo.GetUuid(), err))
 			continue
 		}
 
-		// Set the BIOS version in the validation options
-		// since it's extracted from the opaque data and only available after verification.
-		opts.NVSwitchValidationOpts.VBiosVersion = switchInfoState.GetBiosVersion()
-		err = opts.validateAttestationReportFn(ctx, switchInfo.GetAttestationReport(), opts.NVSwitchValidationOpts)
+		// Set the BIOS version and pass the verified RIM for this switch
+		// since the version is extracted from the opaque data and only available after verification.
+		switchValOpts := opts.NVSwitchValidationOpts
+		switchValOpts.VBiosVersion = switchInfoState.GetBiosVersion()
+		if !opts.VerificationOpts.DisableRIMCheck {
+			switchValOpts.VerifiedVbiosRIM = verifiedSwitchRIM
+		}
+		err = opts.validateAttestationReportFn(ctx, switchInfo.GetAttestationReport(), switchValOpts)
 		if err != nil {
 			allErrs = append(allErrs, fmt.Errorf("switch UUID %q: %w", switchInfo.GetUuid(), err))
-		} else if !opts.NVSwitchValidationOpts.DisableRefCheck {
+		} else if !switchValOpts.DisableRefCheck {
 			// This block only executes if validateAttestationReport succeeds. If reference check is
 			// enabled, success implies that reference measurements matched.
 			switchInfoState.MeasurementsMatched = true

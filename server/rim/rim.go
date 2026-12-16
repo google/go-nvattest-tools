@@ -326,6 +326,9 @@ func (d *Data) verifyXMLSignatureWithRootCert(rootCertPEM []byte, now time.Time)
 // Measurements returns the golden measurements from the RIM.
 // reference to equivalent nvtrust library logic : https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/rim/__init__.py#L345
 func (d *Data) Measurements(rimName, hashFunctionNamespace string) ([]GoldenMeasurement, error) {
+	if d == nil || d.root == nil {
+		return nil, fmt.Errorf("%w", ErrRootElementNil)
+	}
 	payload := d.root.FindElement("Payload")
 	if payload == nil {
 		return nil, fmt.Errorf("%w", ErrElementNotFound)
@@ -364,6 +367,9 @@ func (d *Data) Measurements(rimName, hashFunctionNamespace string) ([]GoldenMeas
 		if err != nil {
 			return nil, fmt.Errorf("attribute 'alternatives' has invalid integer value '%s' for index %d", alternativesStr, index)
 		}
+		if alternatives < 0 {
+			return nil, fmt.Errorf("%w: attribute 'alternatives' has invalid negative value '%d' for index %d", ErrRimSchemaValidationFailed, alternatives, index)
+		}
 
 		sizeStr := child.SelectAttrValue("size", "")
 		if sizeStr == "" {
@@ -381,7 +387,7 @@ func (d *Data) Measurements(rimName, hashFunctionNamespace string) ([]GoldenMeas
 			}
 		}
 
-		measurementValues := make([]string, 0, alternatives)
+		measurementValues := make([]string, 0, min(alternatives, len(attrValues)))
 
 		for i := 0; i < alternatives; i++ {
 			key := "Hash" + strconv.Itoa(i)

@@ -10,8 +10,8 @@ import (
 	"github.com/google/go-nvattest-tools/abi"
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
 	"github.com/google/go-nvattest-tools/server/rim"
-	"github.com/google/go-nvattest-tools/testing/testdata"
 	mock "github.com/google/go-nvattest-tools/testing"
+	"github.com/google/go-nvattest-tools/testing/testdata"
 )
 
 func TestReadFieldAsLittleEndian(t *testing.T) {
@@ -159,20 +159,20 @@ func TestDriverRIMFileID(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := driverRIMFileID(tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch)
+			got, err := DriverRIMFileID(tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch)
 
 			if tc.wantErr {
 				if err == nil {
-					t.Errorf("driverRIMFileID(%q, %v, %q) succeeded, want error", tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch)
+					t.Errorf("DriverRIMFileID(%q, %v, %q) succeeded, want error", tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch)
 				} else if tc.wantErrSubstring != "" && !strings.Contains(err.Error(), tc.wantErrSubstring) {
-					t.Errorf("driverRIMFileID(%q, %v, %q) error = %q, want error containing %q", tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch, err, tc.wantErrSubstring)
+					t.Errorf("DriverRIMFileID(%q, %v, %q) error = %q, want error containing %q", tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch, err, tc.wantErrSubstring)
 				}
 			} else {
 				if err != nil {
-					t.Fatalf("driverRIMFileID(%q, %v, %q) failed unexpectedly; err = %s", tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch, err)
+					t.Fatalf("DriverRIMFileID(%q, %v, %q) failed unexpectedly; err = %s", tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch, err)
 				}
 				if got != tc.want {
-					t.Errorf("driverRIMFileID(%q, %v, %q) = %q, want %q", tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch, got, tc.want)
+					t.Errorf("DriverRIMFileID(%q, %v, %q) = %q, want %q", tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch, got, tc.want)
 				}
 			}
 		})

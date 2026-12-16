@@ -1,9 +1,26 @@
 package validate
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
+
+// ErrUnverifiedRIM is returned when reference measurement validation is requested
+// without verified RIMs and AllowUnverifiedRIM is false.
+var ErrUnverifiedRIM = errors.New("unverified RIM")
+
+// RIMFileIDMismatchError is returned when a supplied VerifiedRIM does not match
+// the RIM file ID expected for the attestation report being validated.
+type RIMFileIDMismatchError struct {
+	rimType  string
+	actual   string
+	expected string
+}
+
+func (e *RIMFileIDMismatchError) Error() string {
+	return fmt.Sprintf("%s RIM file ID mismatch: got %q, expected %q", e.rimType, e.actual, e.expected)
+}
 
 type mismatchedMeasurement struct {
 	index                   int
