@@ -39,9 +39,14 @@ func VerifyGpuQuote(ctx context.Context, gpuInfo *pb.GpuInfo, opts Options) (*pb
 	valOpts := opts.Validation
 	valOpts.DriverVersion = gpuInfo.GetDriverVersion()
 	valOpts.VBiosVersion = gpuInfo.GetVbiosVersion()
-	if verifiedRIMs != nil {
-		valOpts.VerifiedDriverRIM = verifiedRIMs.Driver
-		valOpts.VerifiedVbiosRIM = verifiedRIMs.Vbios
+	if !opts.Verification.DisableRIMCheck {
+		if verifiedRIMs != nil {
+			valOpts.VerifiedDriverRIM = verifiedRIMs.Driver
+			valOpts.VerifiedVbiosRIM = verifiedRIMs.Vbios
+		} else {
+			valOpts.VerifiedDriverRIM = nil
+			valOpts.VerifiedVbiosRIM = nil
+		}
 	}
 	err = opts.validateAttestationReport(ctx, gpuInfo.GetAttestationReport(), valOpts)
 	if err != nil {

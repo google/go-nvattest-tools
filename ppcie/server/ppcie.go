@@ -93,9 +93,14 @@ func VerifySystemQuotes(ctx context.Context, gpuQuote *nvattestpb.GpuAttestation
 		gpuValOpts := opts.GPUValidationOpts
 		gpuValOpts.DriverVersion = gpuInfo.GetDriverVersion()
 		gpuValOpts.VBiosVersion = gpuInfo.GetVbiosVersion()
-		if verifiedRIMs != nil {
-			gpuValOpts.VerifiedDriverRIM = verifiedRIMs.Driver
-			gpuValOpts.VerifiedVbiosRIM = verifiedRIMs.Vbios
+		if !opts.VerificationOpts.DisableRIMCheck {
+			if verifiedRIMs != nil {
+				gpuValOpts.VerifiedDriverRIM = verifiedRIMs.Driver
+				gpuValOpts.VerifiedVbiosRIM = verifiedRIMs.Vbios
+			} else {
+				gpuValOpts.VerifiedDriverRIM = nil
+				gpuValOpts.VerifiedVbiosRIM = nil
+			}
 		}
 		err = opts.validateAttestationReportFn(ctx, gpuInfo.GetAttestationReport(), gpuValOpts)
 		if err != nil {
@@ -119,7 +124,7 @@ func VerifySystemQuotes(ctx context.Context, gpuQuote *nvattestpb.GpuAttestation
 		// since the version is extracted from the opaque data and only available after verification.
 		switchValOpts := opts.NVSwitchValidationOpts
 		switchValOpts.VBiosVersion = switchInfoState.GetBiosVersion()
-		if verifiedSwitchRIM != nil {
+		if !opts.VerificationOpts.DisableRIMCheck {
 			switchValOpts.VerifiedVbiosRIM = verifiedSwitchRIM
 		}
 		err = opts.validateAttestationReportFn(ctx, switchInfo.GetAttestationReport(), switchValOpts)

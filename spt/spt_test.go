@@ -178,24 +178,25 @@ func TestVerifyGpuQuoteWithActualData(t *testing.T) {
 		MeasurementsMatched:         true,
 	}
 
-	gotInfoState, err := VerifyGpuQuote(context.Background(), gpuInfo, opts)
+	gotInfoState, err := VerifyGpuQuote(t.Context(), gpuInfo, opts)
 	if err != nil {
 		t.Fatalf("VerifyGpuQuote() got unexpected error: %v", err)
 	}
 	if diff := cmp.Diff(wantState, gotInfoState, protocmp.Transform()); diff != "" {
 		t.Errorf("VerifyGpuQuote() returned diff (-want +got):\n%s", diff)
 	}
-	if fetchCounts[td.ExpectedGpuDriverRimFileID] != 1 {
-		t.Errorf("driver RIM fetch count = %d, want 1", fetchCounts[td.ExpectedGpuDriverRimFileID])
+	wantFetchCounts := map[string]int{
+		td.ExpectedGpuDriverRimFileID: 1,
+		td.ExpectedGpuVbiosRimFileID:  1,
 	}
-	if fetchCounts[td.ExpectedGpuVbiosRimFileID] != 1 {
-		t.Errorf("VBIOS RIM fetch count = %d, want 1", fetchCounts[td.ExpectedGpuVbiosRimFileID])
+	if diff := cmp.Diff(wantFetchCounts, fetchCounts); diff != "" {
+		t.Errorf("VerifyGpuQuote() RIM fetch counts mismatch (-want +got):\n%s", diff)
 	}
 
 	// Disabling RIM verification while keeping reference checks enabled must fail closed.
 	disableRIMOpts := opts
 	disableRIMOpts.Verification.DisableRIMCheck = true
-	if _, err := VerifyGpuQuote(context.Background(), gpuInfo, disableRIMOpts); !errors.Is(err, validate.ErrUnverifiedRIM) {
+	if _, err := VerifyGpuQuote(t.Context(), gpuInfo, disableRIMOpts); !errors.Is(err, validate.ErrUnverifiedRIM) {
 		t.Errorf("VerifyGpuQuote(DisableRIMCheck=true, DisableRefCheck=false) err = %v, want %v", err, validate.ErrUnverifiedRIM)
 	}
 }

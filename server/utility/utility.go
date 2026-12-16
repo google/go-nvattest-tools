@@ -125,8 +125,13 @@ func formatSwitchBiosVersion(version []byte) string {
 	return string(version)
 }
 
-// DriverRIMFileID returns the file ID for the driver RIM.
-// reference to equivalent nvtrust library logic : https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/cc_admin_utils.py#L433
+// DriverRIMFileID returns the driver RIM file ID for gpuArch and driverVersion.
+// For GPU_ARCHITECTURE_HOPPER it returns "NV_GPU_DRIVER_GH100_<driverVersion>".
+// For GPU_ARCHITECTURE_BLACKWELL it extracts the null-terminated chip info from
+// opaqueFieldDataList (OPAQUE_FIELD_ID_CHIP_INFO) and returns
+// "NV_GPU_CC_DRIVER_<chipInfo>_<driverVersion>".
+// It returns an error for unsupported GPU architectures.
+// Reference: https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/cc_admin_utils.py#L433
 func DriverRIMFileID(driverVersion string, opaqueFieldDataList []*pb.OpaqueFieldData, gpuArch pb.GpuArchitectureType) (string, error) {
 	var prefix string
 

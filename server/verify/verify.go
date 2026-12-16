@@ -168,14 +168,15 @@ type Evaluator interface {
 }
 
 // VerifiedRIM holds a parsed RIM that passed schema, certificate-chain,
-// OCSP, and XML signature verification. Its fields are unexported so callers
-// outside verify cannot construct a VerifiedRIM from unverified bytes.
+// OCSP (unless Options.DisableOCSPCheck is true), XML signature, and version
+// verification. Its fields are unexported so callers outside verify cannot
+// construct a VerifiedRIM without running verification.
 type VerifiedRIM struct {
 	fileID string
 	data   *rim.Data
 }
 
-// FileID returns the RIM file ID that was verified.
+// FileID returns the RIM file ID associated with r, or "" if r is nil.
 func (r *VerifiedRIM) FileID() string {
 	if r == nil {
 		return ""
@@ -189,6 +190,7 @@ func (r *VerifiedRIM) IsVerified() bool {
 }
 
 // Measurements returns the golden measurements from the verified RIM.
+// It returns rim.ErrRootElementNil if !r.IsVerified().
 func (r *VerifiedRIM) Measurements(rimName, hashFunctionNamespace string) ([]rim.GoldenMeasurement, error) {
 	if !r.IsVerified() {
 		return nil, rim.ErrRootElementNil
@@ -197,6 +199,7 @@ func (r *VerifiedRIM) Measurements(rimName, hashFunctionNamespace string) ([]rim
 }
 
 // OpaqueRecords returns the active opaque data records from the verified RIM.
+// It returns rim.ErrRootElementNil if !r.IsVerified().
 func (r *VerifiedRIM) OpaqueRecords() ([]rim.OpaqueRecord, error) {
 	if !r.IsVerified() {
 		return nil, rim.ErrRootElementNil
@@ -210,9 +213,16 @@ type VerifiedGpuRIMs struct {
 	Vbios  *VerifiedRIM
 }
 
-// RIM parses and verifies a raw RIM document (schema, certificate chain, OCSP,
-// and XML signature) and returns its verification state along with a VerifiedRIM
-// backed by the XMLDSig-validated root element.
+// RIM parses and verifies a raw RIM document (schema, certificate chain, OCSP
+// unless opts.DisableOCSPCheck is true, XML signature, and colloquialVersion
+// match against version) and returns its verification state along with a
+// VerifiedRIM backed by the XMLDSig-validated root element.
+//
+// fileID must be non-empty; it is asserted by the caller (NVIDIA RIM XML does
+// not embed the RIM file ID) and is re-checked against the attestation report
+// by validate.AttestationReport. RIM returns an error wrapping
+// ErrRimVerificationFailed if fileID is empty, parsing fails, verification
+// fails, or the RIM's colloquialVersion does not match version.
 func RIM(ctx context.Context, fileID string, rimBytes []byte, version string, opts Options) (*pb.RimState, *VerifiedRIM, error) {
 	if fileID == "" {
 		return nil, nil, fmt.Errorf("%w: RIM file ID cannot be empty", ErrRimVerificationFailed)
@@ -220,11 +230,14 @@ func RIM(ctx context.Context, fileID string, rimBytes []byte, version string, op
 	setupOptions(&opts)
 	rimData, err := rim.Parse(rimBytes)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrRimVerificationFailed, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrRimVerificationFailed, err)
 	}
 	rimState, err := opts.verifyRIM(ctx, opts, rimData, version)
 	if err != nil {
 		return rimState, nil, err
+	}
+	if !rimState.GetVersionMatched() {
+		return rimState, nil, fmt.Errorf("%w: RIM version %q does not match expected version %q", ErrRimVerificationFailed, rimData.ColloquialVersion(), version)
 	}
 	return rimState, &VerifiedRIM{fileID: fileID, data: rimData}, nil
 }
@@ -301,7 +314,7 @@ func GpuInfoWithRIMs(ctx context.Context, gpuInfo *pb.GpuInfo, opts Options) (*p
 	}
 	driverFileID, err := utility.DriverRIMFileID(gpuInfo.GetDriverVersion(), opaqueFieldDataList, opts.GpuOpts.GPUArch)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get driver RIM file ID: %w", err)
+		return nil, nil, fmt.Errorf("getting driver RIM file ID: %w", err)
 	}
 
 	// Fetch and verify VBIOS RIM.
@@ -316,12 +329,15 @@ func GpuInfoWithRIMs(ctx context.Context, gpuInfo *pb.GpuInfo, opts Options) (*p
 	}
 	vbiosFileID, err := utility.VbiosRIMFileID(opaqueFieldDataList, abi.GPU)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get vbios RIM file ID: %w", err)
+		return nil, nil, fmt.Errorf("getting VBIOS RIM file ID: %w", err)
 	}
 
-	verifiedRIMs := &VerifiedGpuRIMs{
-		Driver: &VerifiedRIM{fileID: driverFileID, data: driverRimData},
-		Vbios:  &VerifiedRIM{fileID: vbiosFileID, data: vbiosRimData},
+	verifiedRIMs := &VerifiedGpuRIMs{}
+	if driverRimState.GetVersionMatched() {
+		verifiedRIMs.Driver = &VerifiedRIM{fileID: driverFileID, data: driverRimData}
+	}
+	if vbiosRimState.GetVersionMatched() {
+		verifiedRIMs.Vbios = &VerifiedRIM{fileID: vbiosFileID, data: vbiosRimData}
 	}
 	return gpuInfoState, verifiedRIMs, nil
 }
@@ -397,7 +413,10 @@ func SwitchInfoWithRIMs(ctx context.Context, switchInfo *pb.SwitchInfo, opts Opt
 	switchInfoState.BiosRim = biosRimState
 	biosFileID, err := utility.VbiosRIMFileID(opaqueFieldDataList, abi.SWITCH)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get switch BIOS RIM file ID: %w", err)
+		return nil, nil, fmt.Errorf("getting switch BIOS RIM file ID: %w", err)
+	}
+	if !biosRimState.GetVersionMatched() {
+		return switchInfoState, nil, nil
 	}
 
 	return switchInfoState, &VerifiedRIM{fileID: biosFileID, data: biosRimData}, nil

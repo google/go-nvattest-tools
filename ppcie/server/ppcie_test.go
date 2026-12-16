@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-nvattest-tools/abi"
@@ -28,6 +29,7 @@ import (
 	"github.com/google/go-nvattest-tools/server/validate"
 	"github.com/google/go-nvattest-tools/server/verify"
 	testhelpers "github.com/google/go-nvattest-tools/testing"
+	"github.com/google/go-nvattest-tools/testing/testdata"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
@@ -582,5 +584,52 @@ func TestVerifySystemQuotesForwardsVerifiedRIMsPerDevice(t *testing.T) {
 	}
 	if len(seenSwitchBios) != 2 || seenSwitchBios[0] != sw1Bios || seenSwitchBios[1] != nil {
 		t.Errorf("Switch VerifiedVbiosRIM forwarding = %v, want [%p <nil>]", seenSwitchBios, sw1Bios)
+	}
+}
+
+func TestVerifySystemQuotes_DefaultWiringFailsClosedWithoutRIMCheck(t *testing.T) {
+	validTime, err := time.Parse(time.RFC3339, "2025-09-21T00:00:00Z")
+	if err != nil {
+		t.Fatalf("time.Parse failed: %v", err)
+	}
+
+	opts := Options{
+		GPUValidationOpts: validate.Options{
+			AttestationType: abi.GPU,
+			Nonce:           testdata.PpcieAttestationDataSet.Nonce,
+			GpuArch:         nvattestpb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+		},
+		NVSwitchValidationOpts: validate.Options{
+			AttestationType: abi.SWITCH,
+			Nonce:           testdata.PpcieAttestationDataSet.Nonce,
+		},
+		VerificationOpts: verify.Options{
+			DisableOCSPCheck: true,
+			DisableRIMCheck:  true,
+			GpuOpts: verify.GPUOpts{
+				GPUArch:            nvattestpb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+				MaxCertChainLength: 5,
+			},
+			SwitchOpts: verify.SwitchOpts{MaxCertChainLength: 5},
+			Now: &verify.TimeSet{
+				GPUCertChain:    validTime,
+				SwitchCertChain: validTime,
+			},
+		},
+		validateModesFn: func(*nvattestpb.GpuAttestationQuote, string) error { return nil },
+	}
+
+	gpuQuote := &nvattestpb.GpuAttestationQuote{
+		GpuInfos: testdata.PpcieAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[:1],
+	}
+	switchQuote := &nvattestpb.SwitchAttestationQuote{
+		SwitchInfos: testdata.PpcieAttestationDataSet.SwitchAttestationQuote.GetSwitchInfos()[:1],
+	}
+
+	if _, _, err := VerifySystemQuotes(t.Context(), gpuQuote, nil, opts); !errors.Is(err, validate.ErrUnverifiedRIM) {
+		t.Errorf("VerifySystemQuotes(gpu only, default wiring) err = %v, want %v", err, validate.ErrUnverifiedRIM)
+	}
+	if _, _, err := VerifySystemQuotes(t.Context(), nil, switchQuote, opts); !errors.Is(err, validate.ErrUnverifiedRIM) {
+		t.Errorf("VerifySystemQuotes(switch only, default wiring) err = %v, want %v", err, validate.ErrUnverifiedRIM)
 	}
 }

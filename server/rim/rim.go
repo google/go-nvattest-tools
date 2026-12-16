@@ -368,7 +368,7 @@ func (d *Data) Measurements(rimName, hashFunctionNamespace string) ([]GoldenMeas
 			return nil, fmt.Errorf("attribute 'alternatives' has invalid integer value '%s' for index %d", alternativesStr, index)
 		}
 		if alternatives < 0 {
-			return nil, fmt.Errorf("attribute 'alternatives' has invalid negative value '%d' for index %d", alternatives, index)
+			return nil, fmt.Errorf("%w: attribute 'alternatives' has invalid negative value '%d' for index %d", ErrRimSchemaValidationFailed, alternatives, index)
 		}
 
 		sizeStr := child.SelectAttrValue("size", "")

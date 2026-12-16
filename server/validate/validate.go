@@ -44,12 +44,23 @@ type Options struct {
 	goldenMeasurements  map[RimType][]rim.GoldenMeasurement // GoldenMeasurements is an internal field that holds the golden measurements for GPU and switch devices.
 	goldenOpaqueRecords map[RimType][]rim.OpaqueRecord      // goldenOpaqueRecords holds RIM opaque records (such as MIN_SVN) for GPU devices.
 	AttestationType     abi.AttestationType                 // AttestationType is used to parse the raw attestation report for GPU or switch devices.
-	RimClient           rim.Client                          // RIM client to fetch RIM data when AllowUnverifiedRIM is true and verified RIMs are not provided.
-	DisableRefCheck     bool                                // If true, skip reference check.
-	GpuArch             pb.GpuArchitectureType              // GPUArch is the expected GPU architecture of the GPU device, it helps locate a specific GPU RIM ID.
-	VerifiedDriverRIM   *verify.VerifiedRIM                 // VerifiedDriverRIM is the pre-verified driver RIM from verify (GPU only).
-	VerifiedVbiosRIM    *verify.VerifiedRIM                 // VerifiedVbiosRIM is the pre-verified VBIOS/BIOS RIM from verify (GPU VBIOS or Switch BIOS).
-	AllowUnverifiedRIM  bool                                // If true, allows fetching unverified RIMs from RimClient when VerifiedDriverRIM/VerifiedVbiosRIM are not provided.
+	// RimClient fetches RIM data when AllowUnverifiedRIM is true and verified RIMs are not provided.
+	RimClient rim.Client
+	// DisableRefCheck skips reference measurement checks when true.
+	DisableRefCheck bool
+	// GpuArch is the expected GPU architecture used to compute the driver RIM file ID.
+	GpuArch pb.GpuArchitectureType
+	// VerifiedDriverRIM is the pre-verified driver RIM from verify (GPU only).
+	// In spt/mpt/ppcie, callers may preset this only when DisableRIMCheck is true;
+	// otherwise the per-device RIM verified by verify overrides it.
+	VerifiedDriverRIM *verify.VerifiedRIM
+	// VerifiedVbiosRIM is the pre-verified VBIOS/BIOS RIM from verify (GPU VBIOS or Switch BIOS).
+	// In spt/mpt/ppcie, callers may preset this only when DisableRIMCheck is true;
+	// otherwise the per-device RIM verified by verify overrides it.
+	VerifiedVbiosRIM *verify.VerifiedRIM
+	// AllowUnverifiedRIM allows fetching unverified RIMs from RimClient when
+	// VerifiedDriverRIM/VerifiedVbiosRIM are not provided.
+	AllowUnverifiedRIM bool
 
 	parseAttestationReport func([]byte, abi.AttestationType) (*pb.AttestationReport, error)
 	NewRimClient           func(*http.Client, string) rim.Client
@@ -130,6 +141,11 @@ func reportVersions(ofds []*pb.OpaqueFieldData, attestationType abi.AttestationT
 }
 
 // AttestationReport validates runtime measurements in the attestation report against the golden measurements.
+// When opts.DisableRefCheck is false, callers must supply verified RIMs
+// (opts.VerifiedDriverRIM and opts.VerifiedVbiosRIM for GPU; opts.VerifiedVbiosRIM
+// for switch) or explicitly set opts.AllowUnverifiedRIM; otherwise it fails closed
+// with ErrUnverifiedRIM. If a supplied VerifiedRIM's FileID does not match the
+// attestation report, it returns *RIMFileIDMismatchError.
 func AttestationReport(ctx context.Context, rawAttestationReport []uint8, opts Options) error {
 	if opts.parseAttestationReport == nil {
 		opts.parseAttestationReport = abi.RawAttestationReportToProto
@@ -309,86 +325,83 @@ func doOpaqueRecordsMatch(attestationReport *pb.AttestationReport, opts Options)
 	return nil
 }
 
+type rimSource interface {
+	utility.RIMExtractor
+	utility.OpaqueRecordExtractor
+}
+
+func resolveRIM(
+	verified *verify.VerifiedRIM,
+	rimLabel string,
+	wantFileID func() (string, error),
+	fetchUnverified func(rim.Client) (*rim.Data, error),
+	opts *Options,
+) (rimSource, error) {
+	if verified != nil {
+		if !verified.IsVerified() {
+			return nil, fmt.Errorf("%w: %s RIM has not been verified", ErrUnverifiedRIM, rimLabel)
+		}
+		wantID, err := wantFileID()
+		if err != nil {
+			return nil, fmt.Errorf("getting %s RIM file ID: %w", rimLabel, err)
+		}
+		if verified.FileID() != wantID {
+			return nil, &RIMFileIDMismatchError{rimType: rimLabel, actual: verified.FileID(), expected: wantID}
+		}
+		return verified, nil
+	}
+	if !opts.AllowUnverifiedRIM {
+		return nil, fmt.Errorf("%w: %s validation requires a verified RIM or AllowUnverifiedRIM", ErrUnverifiedRIM, rimLabel)
+	}
+	if opts.RimClient == nil {
+		opts.RimClient = opts.NewRimClient(nil, "")
+	}
+	return fetchUnverified(opts.RimClient)
+}
+
 func gpuGoldenData(ctx context.Context, attestationReport *pb.AttestationReport, opts Options) (map[RimType][]rim.GoldenMeasurement, map[RimType][]rim.OpaqueRecord, error) {
 	ofds := attestationReport.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData()
 
-	var (
-		driverExtractor       utility.RIMExtractor
-		driverOpaqueExtractor utility.OpaqueRecordExtractor
-		vbiosExtractor        utility.RIMExtractor
-		vbiosOpaqueExtractor  utility.OpaqueRecordExtractor
+	driverSource, err := resolveRIM(
+		opts.VerifiedDriverRIM,
+		"driver",
+		func() (string, error) { return utility.DriverRIMFileID(opts.DriverVersion, ofds, opts.GpuArch) },
+		func(client rim.Client) (*rim.Data, error) {
+			return utility.DriverRIMData(ctx, opts.DriverVersion, attestationReport, client, opts.GpuArch)
+		},
+		&opts,
 	)
-
-	if opts.VerifiedDriverRIM != nil {
-		if !opts.VerifiedDriverRIM.IsVerified() {
-			return nil, nil, fmt.Errorf("%w: driver RIM has not been verified", ErrUnverifiedRIM)
-		}
-		wantFileID, err := utility.DriverRIMFileID(opts.DriverVersion, ofds, opts.GpuArch)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to get driver RIM file ID: %w", err)
-		}
-		if opts.VerifiedDriverRIM.FileID() != wantFileID {
-			return nil, nil, &RIMFileIDMismatchError{rimType: "driver", actual: opts.VerifiedDriverRIM.FileID(), expected: wantFileID}
-		}
-		driverExtractor = opts.VerifiedDriverRIM
-		driverOpaqueExtractor = opts.VerifiedDriverRIM
-	} else {
-		if !opts.AllowUnverifiedRIM {
-			return nil, nil, fmt.Errorf("%w: GPU validation requires VerifiedDriverRIM or AllowUnverifiedRIM", ErrUnverifiedRIM)
-		}
-		if opts.RimClient == nil {
-			opts.RimClient = opts.NewRimClient(nil, "")
-		}
-		driverRimData, err := utility.DriverRIMData(ctx, opts.DriverVersion, attestationReport, opts.RimClient, opts.GpuArch)
-		if err != nil {
-			return nil, nil, err
-		}
-		driverExtractor = driverRimData
-		driverOpaqueExtractor = driverRimData
-	}
-
-	if opts.VerifiedVbiosRIM != nil {
-		if !opts.VerifiedVbiosRIM.IsVerified() {
-			return nil, nil, fmt.Errorf("%w: VBIOS RIM has not been verified", ErrUnverifiedRIM)
-		}
-		wantFileID, err := utility.VbiosRIMFileID(ofds, abi.GPU)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to get vbios RIM file ID: %w", err)
-		}
-		if opts.VerifiedVbiosRIM.FileID() != wantFileID {
-			return nil, nil, &RIMFileIDMismatchError{rimType: "vbios", actual: opts.VerifiedVbiosRIM.FileID(), expected: wantFileID}
-		}
-		vbiosExtractor = opts.VerifiedVbiosRIM
-		vbiosOpaqueExtractor = opts.VerifiedVbiosRIM
-	} else {
-		if !opts.AllowUnverifiedRIM {
-			return nil, nil, fmt.Errorf("%w: GPU validation requires VerifiedVbiosRIM or AllowUnverifiedRIM", ErrUnverifiedRIM)
-		}
-		if opts.RimClient == nil {
-			opts.RimClient = opts.NewRimClient(nil, "")
-		}
-		vbiosRimData, err := utility.GpuVbiosRIMData(ctx, attestationReport, opts.RimClient)
-		if err != nil {
-			return nil, nil, err
-		}
-		vbiosExtractor = vbiosRimData
-		vbiosOpaqueExtractor = vbiosRimData
-	}
-
-	driverGolden, err := utility.DriverGoldenMeasurements(driverExtractor)
-	if err != nil {
-		return nil, nil, err
-	}
-	vbiosGolden, err := utility.VbiosGoldenMeasurements(vbiosExtractor)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	driverOpaqueRecords, err := utility.DriverOpaqueRecords(driverOpaqueExtractor)
+	vbiosSource, err := resolveRIM(
+		opts.VerifiedVbiosRIM,
+		"vbios",
+		func() (string, error) { return utility.VbiosRIMFileID(ofds, abi.GPU) },
+		func(client rim.Client) (*rim.Data, error) {
+			return utility.GpuVbiosRIMData(ctx, attestationReport, client)
+		},
+		&opts,
+	)
 	if err != nil {
 		return nil, nil, err
 	}
-	vbiosOpaqueRecords, err := utility.VbiosOpaqueRecords(vbiosOpaqueExtractor)
+
+	driverGolden, err := utility.DriverGoldenMeasurements(driverSource)
+	if err != nil {
+		return nil, nil, err
+	}
+	vbiosGolden, err := utility.VbiosGoldenMeasurements(vbiosSource)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	driverOpaqueRecords, err := utility.DriverOpaqueRecords(driverSource)
+	if err != nil {
+		return nil, nil, err
+	}
+	vbiosOpaqueRecords, err := utility.VbiosOpaqueRecords(vbiosSource)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -405,34 +418,20 @@ func gpuGoldenData(ctx context.Context, attestationReport *pb.AttestationReport,
 func switchGoldenMeasurements(ctx context.Context, attestationReport *pb.AttestationReport, opts Options) (map[RimType][]rim.GoldenMeasurement, error) {
 	ofds := attestationReport.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData()
 
-	var biosExtractor utility.RIMExtractor
-	if opts.VerifiedVbiosRIM != nil {
-		if !opts.VerifiedVbiosRIM.IsVerified() {
-			return nil, fmt.Errorf("%w: switch BIOS RIM has not been verified", ErrUnverifiedRIM)
-		}
-		wantFileID, err := utility.VbiosRIMFileID(ofds, opts.AttestationType)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get vbios RIM file ID: %w", err)
-		}
-		if opts.VerifiedVbiosRIM.FileID() != wantFileID {
-			return nil, &RIMFileIDMismatchError{rimType: "switch bios", actual: opts.VerifiedVbiosRIM.FileID(), expected: wantFileID}
-		}
-		biosExtractor = opts.VerifiedVbiosRIM
-	} else {
-		if !opts.AllowUnverifiedRIM {
-			return nil, fmt.Errorf("%w: switch validation requires VerifiedVbiosRIM or AllowUnverifiedRIM", ErrUnverifiedRIM)
-		}
-		if opts.RimClient == nil {
-			opts.RimClient = opts.NewRimClient(nil, "")
-		}
-		vbiosRimData, err := utility.SwitchBiosRIMData(ctx, attestationReport, opts.RimClient)
-		if err != nil {
-			return nil, err
-		}
-		biosExtractor = vbiosRimData
+	biosSource, err := resolveRIM(
+		opts.VerifiedVbiosRIM,
+		"switch BIOS",
+		func() (string, error) { return utility.VbiosRIMFileID(ofds, abi.SWITCH) },
+		func(client rim.Client) (*rim.Data, error) {
+			return utility.SwitchBiosRIMData(ctx, attestationReport, client)
+		},
+		&opts,
+	)
+	if err != nil {
+		return nil, err
 	}
 
-	vbiosGolden, err := utility.VbiosGoldenMeasurements(biosExtractor)
+	vbiosGolden, err := utility.VbiosGoldenMeasurements(biosSource)
 	if err != nil {
 		return nil, err
 	}
