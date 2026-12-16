@@ -125,9 +125,9 @@ func formatSwitchBiosVersion(version []byte) string {
 	return string(version)
 }
 
-// driverRIMFileID returns the file ID for the driver RIM.
+// DriverRIMFileID returns the file ID for the driver RIM.
 // reference to equivalent nvtrust library logic : https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/cc_admin_utils.py#L433
-func driverRIMFileID(driverVersion string, opaqueFieldDataList []*pb.OpaqueFieldData, gpuArch pb.GpuArchitectureType) (string, error) {
+func DriverRIMFileID(driverVersion string, opaqueFieldDataList []*pb.OpaqueFieldData, gpuArch pb.GpuArchitectureType) (string, error) {
 	var prefix string
 
 	switch gpuArch {
@@ -191,7 +191,7 @@ var rimParse = rim.Parse
 // DriverRIMData returns the RIM data for the GPU device driver.
 var DriverRIMData = func(ctx context.Context, driverVersion string, reportProto *pb.AttestationReport, rimClient rim.Client, gpuArch pb.GpuArchitectureType) (*rim.Data, error) {
 	opaqueFieldDataList := reportProto.SpdmMeasurementResponse.GetOpaqueData().GetOpaqueFieldData()
-	fileID, err := driverRIMFileID(driverVersion, opaqueFieldDataList, gpuArch)
+	fileID, err := DriverRIMFileID(driverVersion, opaqueFieldDataList, gpuArch)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get driver RIM file ID: %w", err)
 	}

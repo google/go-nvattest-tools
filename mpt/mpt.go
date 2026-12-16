@@ -39,21 +39,26 @@ func VerifySystemQuotes(ctx context.Context, quote *pb.GpuAttestationQuote, opts
 
 	for _, gpuInfo := range quote.GetGpuInfos() {
 		// 2. Perform verification for the specific GPU.
-		gpuInfoState, err := verify.GpuInfo(ctx, gpuInfo, opts.Verification)
+		gpuInfoState, verifiedRIMs, err := verify.GpuInfoWithRIMs(ctx, gpuInfo, opts.Verification)
 		if err != nil {
 			allErrs = append(allErrs, fmt.Errorf("GPU UUID %q: %w", gpuInfo.GetUuid(), err))
 			// Skip this GPU and avoid appending a nil gpuInfoState.
 			continue
 		}
 
-		// 3. Verification succeeded, so proceed with validation.
-		opts.Validation.DriverVersion = gpuInfo.GetDriverVersion()
-		opts.Validation.VBiosVersion = gpuInfo.GetVbiosVersion()
+		// 3. Verification succeeded, so proceed with validation using the verified RIMs.
+		valOpts := opts.Validation
+		valOpts.DriverVersion = gpuInfo.GetDriverVersion()
+		valOpts.VBiosVersion = gpuInfo.GetVbiosVersion()
+		if verifiedRIMs != nil {
+			valOpts.VerifiedDriverRIM = verifiedRIMs.Driver
+			valOpts.VerifiedVbiosRIM = verifiedRIMs.Vbios
+		}
 
-		err = validate.AttestationReport(ctx, gpuInfo.GetAttestationReport(), opts.Validation)
+		err = validate.AttestationReport(ctx, gpuInfo.GetAttestationReport(), valOpts)
 		if err != nil {
 			allErrs = append(allErrs, fmt.Errorf("GPU UUID %q: %w", gpuInfo.GetUuid(), err))
-		} else if !opts.Validation.DisableRefCheck {
+		} else if !valOpts.DisableRefCheck {
 			gpuInfoState.MeasurementsMatched = true
 		}
 

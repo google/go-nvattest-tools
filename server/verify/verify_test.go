@@ -1669,6 +1669,135 @@ func TestSwitchInfoCustomDeviceRootCertPool(t *testing.T) {
 	}
 }
 
+func TestVerifiedRIM(t *testing.T) {
+	t.Run("nil_and_zero_value_are_not_verified", func(t *testing.T) {
+		var nilRIM *VerifiedRIM
+		if nilRIM.IsVerified() || nilRIM.FileID() != "" {
+			t.Errorf("nil VerifiedRIM should not be verified")
+		}
+		if _, err := nilRIM.Measurements("driver", ""); !errors.Is(err, rim.ErrRootElementNil) {
+			t.Errorf("nil VerifiedRIM.Measurements() err = %v, want %v", err, rim.ErrRootElementNil)
+		}
+		if _, err := nilRIM.OpaqueRecords(); !errors.Is(err, rim.ErrRootElementNil) {
+			t.Errorf("nil VerifiedRIM.OpaqueRecords() err = %v, want %v", err, rim.ErrRootElementNil)
+		}
+
+		zeroRIM := &VerifiedRIM{}
+		if zeroRIM.IsVerified() || zeroRIM.FileID() != "" {
+			t.Errorf("zero VerifiedRIM should not be verified")
+		}
+		if _, err := zeroRIM.Measurements("driver", ""); !errors.Is(err, rim.ErrRootElementNil) {
+			t.Errorf("zero VerifiedRIM.Measurements() err = %v, want %v", err, rim.ErrRootElementNil)
+		}
+		if _, err := zeroRIM.OpaqueRecords(); !errors.Is(err, rim.ErrRootElementNil) {
+			t.Errorf("zero VerifiedRIM.OpaqueRecords() err = %v, want %v", err, rim.ErrRootElementNil)
+		}
+	})
+
+	t.Run("RIM_empty_file_id_fails", func(t *testing.T) {
+		_, vr, err := RIM(t.Context(), "", []byte("<rim/>"), "550.90.07", Options{DisableOCSPCheck: true})
+		if !errors.Is(err, ErrRimVerificationFailed) || vr != nil {
+			t.Errorf("RIM() with empty fileID = (%v, %v), want (nil, ErrRimVerificationFailed)", vr, err)
+		}
+	})
+
+	t.Run("RIM_invalid_xml_fails", func(t *testing.T) {
+		_, vr, err := RIM(t.Context(), "id-1", []byte("not-xml"), "550.90.07", Options{DisableOCSPCheck: true})
+		if !errors.Is(err, ErrRimVerificationFailed) || vr != nil {
+			t.Errorf("RIM() with invalid XML = (%v, %v), want (nil, ErrRimVerificationFailed)", vr, err)
+		}
+	})
+
+	t.Run("RIM_verifies_real_signed_rim", func(t *testing.T) {
+		validTime, err := time.Parse(time.RFC3339, "2025-09-21T00:00:00Z")
+		if err != nil {
+			t.Fatalf("time.Parse failed: %v", err)
+		}
+		driverRimXML, err := td.ReadXMLFile("rim/NV_GPU_DRIVER_GH100_550.90.07.xml")
+		if err != nil {
+			t.Fatalf("ReadXMLFile failed: %v", err)
+		}
+		state, vr, err := RIM(t.Context(), td.ExpectedGpuDriverRimFileID, []byte(driverRimXML), td.RawGpuAttestationReportTestData.DriverVersion, Options{
+			DisableOCSPCheck: true,
+			Now: &TimeSet{
+				RIMCertChain:     validTime,
+				RIMOCSPCertChain: validTime,
+			},
+		})
+		if err != nil {
+			t.Fatalf("RIM() unexpected error: %v", err)
+		}
+		if !state.GetSignatureVerified() || !state.GetSchemaValidated() {
+			t.Errorf("RIM() state = %+v, want schema validated and signature verified", state)
+		}
+		if !vr.IsVerified() || vr.FileID() != td.ExpectedGpuDriverRimFileID {
+			t.Errorf("VerifiedRIM = (verified=%v, fileID=%q), want (true, %q)", vr.IsVerified(), vr.FileID(), td.ExpectedGpuDriverRimFileID)
+		}
+		ms, err := utility.DriverGoldenMeasurements(vr)
+		if err != nil || len(ms) == 0 {
+			t.Errorf("DriverGoldenMeasurements(vr) = (%d measurements, %v), want non-empty and nil err", len(ms), err)
+		}
+		if _, err := utility.DriverOpaqueRecords(vr); err != nil {
+			t.Errorf("DriverOpaqueRecords(vr) unexpected error: %v", err)
+		}
+	})
+
+	t.Run("GpuInfoWithRIMs_returns_nil_when_DisableRIMCheck_true", func(t *testing.T) {
+		gpuInfo := &pb.GpuInfo{
+			Uuid:                        "gpu-1",
+			DriverVersion:               td.RawGpuAttestationReportTestData.DriverVersion,
+			VbiosVersion:                td.RawGpuAttestationReportTestData.VBiosVersion,
+			GpuArchitecture:             pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+			AttestationCertificateChain: td.GpuAttestationCertificateChain,
+			AttestationReport:           td.RawGpuAttestationReportTestData.RawAttestationReport,
+		}
+		opts := Options{
+			DisableRIMCheck:  true,
+			DisableOCSPCheck: true,
+			GpuOpts:          GPUOpts{GPUArch: pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER, MaxCertChainLength: 5},
+			verifyGPUCertificateChain: func([]*x509.Certificate, *x509.CertPool, Options, string) error {
+				return nil
+			},
+			verifyAttestationReportSignature: func([]byte, *x509.Certificate, verificationMode) error {
+				return nil
+			},
+		}
+		state, rims, err := GpuInfoWithRIMs(t.Context(), gpuInfo, opts)
+		if err != nil {
+			t.Fatalf("GpuInfoWithRIMs() unexpected error: %v", err)
+		}
+		if state == nil || rims != nil {
+			t.Errorf("GpuInfoWithRIMs(DisableRIMCheck=true) = (%v, %v), want (non-nil, nil)", state, rims)
+		}
+	})
+
+	t.Run("SwitchInfoWithRIMs_returns_nil_when_DisableRIMCheck_true", func(t *testing.T) {
+		switchInfo := &pb.SwitchInfo{
+			Uuid:                        "sw-1",
+			AttestationCertificateChain: td.SwitchAttestationCertificateChain,
+			AttestationReport:           td.RawSwitchAttestationReportTestData.RawAttestationReport,
+		}
+		opts := Options{
+			DisableRIMCheck:  true,
+			DisableOCSPCheck: true,
+			SwitchOpts:       SwitchOpts{MaxCertChainLength: 5},
+			verifySwitchCertificateChain: func([]*x509.Certificate, *x509.CertPool, Options, string) error {
+				return nil
+			},
+			verifyAttestationReportSignature: func([]byte, *x509.Certificate, verificationMode) error {
+				return nil
+			},
+		}
+		state, swRIM, err := SwitchInfoWithRIMs(t.Context(), switchInfo, opts)
+		if err != nil {
+			t.Fatalf("SwitchInfoWithRIMs() unexpected error: %v", err)
+		}
+		if state == nil || swRIM != nil {
+			t.Errorf("SwitchInfoWithRIMs(DisableRIMCheck=true) = (%v, %v), want (non-nil, nil)", state, swRIM)
+		}
+	})
+}
+
 // hasCertificateBlock reports whether data contains at least one PEM block of
 // type CERTIFICATE.
 func hasCertificateBlock(data []byte) bool {

@@ -10,8 +10,8 @@ import (
 	"github.com/google/go-nvattest-tools/abi"
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
 	"github.com/google/go-nvattest-tools/server/rim"
-	"github.com/google/go-nvattest-tools/testing/testdata"
 	mock "github.com/google/go-nvattest-tools/testing"
+	"github.com/google/go-nvattest-tools/testing/testdata"
 )
 
 func TestReadFieldAsLittleEndian(t *testing.T) {
@@ -159,7 +159,7 @@ func TestDriverRIMFileID(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := driverRIMFileID(tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch)
+			got, err := DriverRIMFileID(tc.driverVersion, tc.opaqueFieldDataList, tc.gpuArch)
 
 			if tc.wantErr {
 				if err == nil {

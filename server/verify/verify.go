@@ -167,9 +167,78 @@ type Evaluator interface {
 	CertificateChain() []*x509.Certificate
 }
 
+// VerifiedRIM holds a parsed RIM that passed schema, certificate-chain,
+// OCSP, and XML signature verification. Its fields are unexported so callers
+// outside verify cannot construct a VerifiedRIM from unverified bytes.
+type VerifiedRIM struct {
+	fileID string
+	data   *rim.Data
+}
+
+// FileID returns the RIM file ID that was verified.
+func (r *VerifiedRIM) FileID() string {
+	if r == nil {
+		return ""
+	}
+	return r.fileID
+}
+
+// IsVerified reports whether r holds a verified RIM.
+func (r *VerifiedRIM) IsVerified() bool {
+	return r != nil && r.data != nil && r.fileID != ""
+}
+
+// Measurements returns the golden measurements from the verified RIM.
+func (r *VerifiedRIM) Measurements(rimName, hashFunctionNamespace string) ([]rim.GoldenMeasurement, error) {
+	if !r.IsVerified() {
+		return nil, rim.ErrRootElementNil
+	}
+	return r.data.Measurements(rimName, hashFunctionNamespace)
+}
+
+// OpaqueRecords returns the active opaque data records from the verified RIM.
+func (r *VerifiedRIM) OpaqueRecords() ([]rim.OpaqueRecord, error) {
+	if !r.IsVerified() {
+		return nil, rim.ErrRootElementNil
+	}
+	return r.data.OpaqueRecords()
+}
+
+// VerifiedGpuRIMs holds the verified driver and VBIOS RIMs for a GPU.
+type VerifiedGpuRIMs struct {
+	Driver *VerifiedRIM
+	Vbios  *VerifiedRIM
+}
+
+// RIM parses and verifies a raw RIM document (schema, certificate chain, OCSP,
+// and XML signature) and returns its verification state along with a VerifiedRIM
+// backed by the XMLDSig-validated root element.
+func RIM(ctx context.Context, fileID string, rimBytes []byte, version string, opts Options) (*pb.RimState, *VerifiedRIM, error) {
+	if fileID == "" {
+		return nil, nil, fmt.Errorf("%w: RIM file ID cannot be empty", ErrRimVerificationFailed)
+	}
+	setupOptions(&opts)
+	rimData, err := rim.Parse(rimBytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrRimVerificationFailed, err)
+	}
+	rimState, err := opts.verifyRIM(ctx, opts, rimData, version)
+	if err != nil {
+		return rimState, nil, err
+	}
+	return rimState, &VerifiedRIM{fileID: fileID, data: rimData}, nil
+}
+
 // GpuInfo verifies the GPU Info for a single GPU device and returns the verification results.
 // reference to equivalent nvtrust library logic : https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/cc_admin.py#L337
 func GpuInfo(ctx context.Context, gpuInfo *pb.GpuInfo, opts Options) (*pb.GpuInfoState, error) {
+	state, _, err := GpuInfoWithRIMs(ctx, gpuInfo, opts)
+	return state, err
+}
+
+// GpuInfoWithRIMs verifies the GPU Info for a single GPU device and returns both the
+// verification results and the verified driver and VBIOS RIMs (nil when DisableRIMCheck is true).
+func GpuInfoWithRIMs(ctx context.Context, gpuInfo *pb.GpuInfo, opts Options) (*pb.GpuInfoState, *VerifiedGpuRIMs, error) {
 	setupOptions(&opts)
 	gpuInfoState := &pb.GpuInfoState{}
 	gpuInfoState.GpuUuid = gpuInfo.GetUuid()
@@ -178,25 +247,25 @@ func GpuInfo(ctx context.Context, gpuInfo *pb.GpuInfo, opts Options) (*pb.GpuInf
 
 	// 1. verify the GPU architecture.
 	if gpuInfo.GetGpuArchitecture() != opts.GpuOpts.GPUArch {
-		return nil, ErrGPUArchitectureMismatch
+		return nil, nil, ErrGPUArchitectureMismatch
 	}
 
 	// 2. verify the certificate chain for GPU device.
 	certificateChain, err := ParsePEMCertificateChain(gpuInfo.GetAttestationCertificateChain())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 1. parse the attestation report.
 	reportProto, err := abi.RawAttestationReportToProto(gpuInfo.GetAttestationReport(), abi.AttestationType(verificationModeGPU))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	opaqueFieldDataList := reportProto.SpdmMeasurementResponse.GetOpaqueData().GetOpaqueFieldData()
 	attestationReportFWID := hex.EncodeToString(abi.ExtractOpaqueValue(opaqueFieldDataList, pb.OpaqueDataType_OPAQUE_FIELD_ID_FWID))
 	if err := opts.verifyGPUCertificateChain(certificateChain, opts.DeviceRootCertPool, opts, attestationReportFWID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	gpuInfoState.AttestationCertificateChain = gpuInfo.GetAttestationCertificateChain()
 
@@ -206,48 +275,67 @@ func GpuInfo(ctx context.Context, gpuInfo *pb.GpuInfo, opts Options) (*pb.GpuInf
 		gpuInfoState.CertChainOcsp = ocspState
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 4. verify the signature of the attestation report.
 	if err := opts.verifyAttestationReportSignature(gpuInfo.GetAttestationReport(), certificateChain[0], verificationModeGPU); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	gpuInfoState.SignatureVerified = true
 
 	// 5. Fetch and verify RIMs.
 	if opts.DisableRIMCheck {
-		return gpuInfoState, nil
+		return gpuInfoState, nil, nil
 	}
 
 	// Fetch and verify driver RIM.
 	driverRimData, err := utility.DriverRIMData(ctx, gpuInfo.GetDriverVersion(), reportProto, opts.RimClient, opts.GpuOpts.GPUArch)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	driverRimState, err := opts.verifyRIM(ctx, opts, driverRimData, gpuInfo.GetDriverVersion())
 	gpuInfoState.DriverRim = driverRimState
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	driverFileID, err := utility.DriverRIMFileID(gpuInfo.GetDriverVersion(), opaqueFieldDataList, opts.GpuOpts.GPUArch)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get driver RIM file ID: %w", err)
 	}
 
 	// Fetch and verify VBIOS RIM.
 	vbiosRimData, err := utility.GpuVbiosRIMData(ctx, reportProto, opts.RimClient)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	vbiosRimState, err := opts.verifyRIM(ctx, opts, vbiosRimData, gpuInfo.GetVbiosVersion())
 	gpuInfoState.VbiosRim = vbiosRimState
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	vbiosFileID, err := utility.VbiosRIMFileID(opaqueFieldDataList, abi.GPU)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get vbios RIM file ID: %w", err)
 	}
 
-	return gpuInfoState, nil
+	verifiedRIMs := &VerifiedGpuRIMs{
+		Driver: &VerifiedRIM{fileID: driverFileID, data: driverRimData},
+		Vbios:  &VerifiedRIM{fileID: vbiosFileID, data: vbiosRimData},
+	}
+	return gpuInfoState, verifiedRIMs, nil
 }
 
 // SwitchInfo verifies the Switch Info for a single Switch device and returns the verification results.
 // reference to equivalent nvtrust library logic : https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/attestation_sdk/src/nv_attestation_sdk/verifiers/nv_switch_verifier/nvswitch_admin.py#L122
 func SwitchInfo(ctx context.Context, switchInfo *pb.SwitchInfo, opts Options) (*pb.SwitchInfoState, error) {
+	state, _, err := SwitchInfoWithRIMs(ctx, switchInfo, opts)
+	return state, err
+}
+
+// SwitchInfoWithRIMs verifies the Switch Info for a single Switch device and returns both the
+// verification results and the verified BIOS RIM (nil when DisableRIMCheck is true).
+func SwitchInfoWithRIMs(ctx context.Context, switchInfo *pb.SwitchInfo, opts Options) (*pb.SwitchInfoState, *VerifiedRIM, error) {
 	setupOptions(&opts)
 
 	switchInfoState := &pb.SwitchInfoState{}
@@ -256,19 +344,19 @@ func SwitchInfo(ctx context.Context, switchInfo *pb.SwitchInfo, opts Options) (*
 	// 1. parse the attestation report.
 	reportProto, err := abi.RawAttestationReportToProto(switchInfo.GetAttestationReport(), abi.AttestationType(verificationModeSwitch))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 2. verify the certificate chain for switch device.
 	certificateChain, err := ParsePEMCertificateChain(switchInfo.GetAttestationCertificateChain())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	opaqueFieldDataList := reportProto.SpdmMeasurementResponse.GetOpaqueData().GetOpaqueFieldData()
 	attestationReportFWID := hex.EncodeToString(abi.ExtractOpaqueValue(opaqueFieldDataList, pb.OpaqueDataType_OPAQUE_FIELD_ID_FWID))
 	if err := opts.verifySwitchCertificateChain(certificateChain, opts.DeviceRootCertPool, opts, attestationReportFWID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	switchInfoState.AttestationCertificateChain = switchInfo.GetAttestationCertificateChain()
 
@@ -278,37 +366,41 @@ func SwitchInfo(ctx context.Context, switchInfo *pb.SwitchInfo, opts Options) (*
 		switchInfoState.CertChainOcsp = ocspState
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 4. verify the signature of the attestation report.
 	if err := opts.verifyAttestationReportSignature(switchInfo.GetAttestationReport(), certificateChain[0], verificationModeSwitch); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	switchInfoState.SignatureVerified = true
 
 	version, err := utility.FormatVbiosVersion(abi.ExtractOpaqueValue(opaqueFieldDataList, pb.OpaqueDataType_OPAQUE_FIELD_ID_VBIOS_VERSION), abi.SWITCH)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	switchInfoState.BiosVersion = version
 
 	// 5. Fetch and Verify RIM.
 	if opts.DisableRIMCheck {
-		return switchInfoState, nil
+		return switchInfoState, nil, nil
 	}
 
 	biosRimData, err := utility.SwitchBiosRIMData(ctx, reportProto, opts.RimClient)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	biosRimState, err := opts.verifyRIM(ctx, opts, biosRimData, version)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	switchInfoState.BiosRim = biosRimState
+	biosFileID, err := utility.VbiosRIMFileID(opaqueFieldDataList, abi.SWITCH)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get switch BIOS RIM file ID: %w", err)
+	}
 
-	return switchInfoState, nil
+	return switchInfoState, &VerifiedRIM{fileID: biosFileID, data: biosRimData}, nil
 }
 
 // verifyGPUCertificateChain verifies the certificate chain for a GPU device.

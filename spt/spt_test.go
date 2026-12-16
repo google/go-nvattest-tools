@@ -11,11 +11,12 @@ import (
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
 	"github.com/google/go-nvattest-tools/server/validate"
 	"github.com/google/go-nvattest-tools/server/verify"
-	td "github.com/google/go-nvattest-tools/testing/testdata"
 	testmock "github.com/google/go-nvattest-tools/testing"
+	td "github.com/google/go-nvattest-tools/testing/testdata"
 	"golang.org/x/crypto/ocsp"
 	"google.golang.org/protobuf/testing/protocmp"
 )
+
 func TestVerifyGpuQuote(t *testing.T) {
 	errDummy := errors.New("dummy error")
 	sampleAttestationReport := td.RawGpuAttestationReportTestData.RawAttestationReport
@@ -63,8 +64,8 @@ func TestVerifyGpuQuote(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.opts.verifyGpuInfo = func(context.Context, *pb.GpuInfo, verify.Options) (*pb.GpuInfoState, error) {
-				return &pb.GpuInfoState{GpuUuid: "gpu-verified-ok"}, tc.gpuInfoErr
+			tc.opts.verifyGpuInfo = func(context.Context, *pb.GpuInfo, verify.Options) (*pb.GpuInfoState, *verify.VerifiedGpuRIMs, error) {
+				return &pb.GpuInfoState{GpuUuid: "gpu-verified-ok"}, nil, tc.gpuInfoErr
 			}
 			tc.opts.validateAttestationReport = func(context.Context, []byte, validate.Options) error {
 				if tc.validateAttestationReportErr != nil {
@@ -119,8 +120,14 @@ func TestVerifyGpuQuoteWithActualData(t *testing.T) {
 		AttestationCertificateChain: td.GpuAttestationCertificateChain,
 		AttestationReport:           td.RawGpuAttestationReportTestData.RawAttestationReport,
 	}
+	fetchCounts := make(map[string]int)
 	rimClient := &testmock.MockRimClient{
 		FetchRIMFunc: func(ctx context.Context, rimID string) ([]byte, error) {
+			fetchCounts[rimID]++
+			if fetchCounts[rimID] > 1 {
+				// Any second fetch simulates a TOCTOU tampering attempt with unsigned bytes.
+				return []byte("<SoftwareIdentity><Payload/></SoftwareIdentity>"), nil
+			}
 			switch rimID {
 			case td.ExpectedGpuDriverRimFileID:
 				return []byte(driverRimXML), nil
@@ -177,5 +184,18 @@ func TestVerifyGpuQuoteWithActualData(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantState, gotInfoState, protocmp.Transform()); diff != "" {
 		t.Errorf("VerifyGpuQuote() returned diff (-want +got):\n%s", diff)
+	}
+	if fetchCounts[td.ExpectedGpuDriverRimFileID] != 1 {
+		t.Errorf("driver RIM fetch count = %d, want 1", fetchCounts[td.ExpectedGpuDriverRimFileID])
+	}
+	if fetchCounts[td.ExpectedGpuVbiosRimFileID] != 1 {
+		t.Errorf("VBIOS RIM fetch count = %d, want 1", fetchCounts[td.ExpectedGpuVbiosRimFileID])
+	}
+
+	// Disabling RIM verification while keeping reference checks enabled must fail closed.
+	disableRIMOpts := opts
+	disableRIMOpts.Verification.DisableRIMCheck = true
+	if _, err := VerifyGpuQuote(context.Background(), gpuInfo, disableRIMOpts); !errors.Is(err, validate.ErrUnverifiedRIM) {
+		t.Errorf("VerifyGpuQuote(DisableRIMCheck=true, DisableRefCheck=false) err = %v, want %v", err, validate.ErrUnverifiedRIM)
 	}
 }
