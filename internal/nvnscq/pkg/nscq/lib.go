@@ -297,6 +297,9 @@ func (l *library) SwitchArchitecture(session *Session) (int8, Return) {
 	return l.lastArch, ret
 }
 
+// SwitchAttestationReport retrieves the attestation report for the given NVSwitch UUID.
+// WARNING: This function is NOT thread-safe. It uses a single `lastAttestationReport`
+// and `lastRC` field on the library instance to retrieve the value from the C callback.
 func (l *library) SwitchAttestationReport(session *Session, nonce [NonceLength]uint8, uuid string) ([]uint8, Return) {
 	if session == nil {
 		return nil, ErrorNilReference
@@ -306,6 +309,7 @@ func (l *library) SwitchAttestationReport(session *Session, nonce [NonceLength]u
 	}
 	l.lastAttestationReport = nil
 	l.lastRC = ErrorUnspecified
+	defer func() { l.lastAttestationReport = nil }()
 	ret := l.nscqBindings.setInput(session, 0, string(nonce[:]), NonceLength)
 	if ret != Success {
 		return nil, ErrorSetInputFailed
@@ -313,19 +317,19 @@ func (l *library) SwitchAttestationReport(session *Session, nonce [NonceLength]u
 	path := fmt.Sprintf("/%s%s", uuid, attestationReportPath)
 	ret = l.nscqBindings.sessionPathObserveAttestationReport(session, path, l)
 	if ret != Success {
-		l.lastAttestationReport = nil
 		return nil, ret
 	}
 	if l.lastRC != Success {
-		l.lastAttestationReport = nil
 		return nil, l.lastRC
 	}
 	report := make([]uint8, len(l.lastAttestationReport))
 	copy(report, l.lastAttestationReport)
-	l.lastAttestationReport = nil
 	return report, Success
 }
 
+// SwitchAttestationCertificateChain retrieves the attestation certificate chain for the given NVSwitch UUID.
+// WARNING: This function is NOT thread-safe. It uses a single `lastAttestationCertChain`
+// and `lastRC` field on the library instance to retrieve the value from the C callback.
 func (l *library) SwitchAttestationCertificateChain(session *Session, uuid string) ([]uint8, Return) {
 	if session == nil {
 		return nil, ErrorNilReference
@@ -335,19 +339,17 @@ func (l *library) SwitchAttestationCertificateChain(session *Session, uuid strin
 	}
 	l.lastAttestationCertChain = nil
 	l.lastRC = ErrorUnspecified
+	defer func() { l.lastAttestationCertChain = nil }()
 	path := fmt.Sprintf("/%s%s", uuid, attestationCertificateChainPath)
 	ret := l.nscqBindings.sessionPathObserveAttestationCertificateChain(session, path, l)
 	if ret != Success {
-		l.lastAttestationCertChain = nil
 		return nil, ret
 	}
 	if l.lastRC != Success {
-		l.lastAttestationCertChain = nil
 		return nil, l.lastRC
 	}
 	certChain := make([]uint8, len(l.lastAttestationCertChain))
 	copy(certChain, l.lastAttestationCertChain)
-	l.lastAttestationCertChain = nil
 	return certChain, Success
 }
 

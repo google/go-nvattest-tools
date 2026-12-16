@@ -708,6 +708,18 @@ func TestSwitchAttestationReport(t *testing.T) {
 			wantRet: ErrorUnspecified,
 		},
 		{
+			name:    "observe_error_after_successful_callback",
+			session: &Session{},
+			mockAttestationReportBinding: func(session *Session, path string, l *library) Return {
+				l.handleAttestationReportCallback([]uint8{1, 2}, Success)
+				return ErrorInvalidUUID
+			},
+			mockInputBinding: func(session *Session, nonce uint32, uuid string, reportSize uint32) Return {
+				return Success
+			},
+			wantRet: ErrorInvalidUUID,
+		},
+		{
 			name:    "callback_error_with_observe_success",
 			session: &Session{},
 			mockAttestationReportBinding: func(session *Session, path string, l *library) Return {
@@ -751,7 +763,11 @@ func TestSwitchAttestationReport(t *testing.T) {
 			require.Equal(t, tc.wantRet, ret)
 			if tc.wantRet == Success {
 				want := append([]uint8(nil), tc.wantAttestationReport...)
-				successReport[0] = 0 // Mutate source backing array to verify deep copy.
+				if len(successReport) > 0 {
+					orig := successReport[0]
+					successReport[0] = 0 // Mutate source backing array to verify deep copy.
+					defer func() { successReport[0] = orig }()
+				}
 				if !reflect.DeepEqual(want, attestationReport) {
 					t.Fatal("attestationReport is not a deep copy")
 				}
@@ -790,6 +806,23 @@ func TestSwitchAttestationReportNoStaleSliceAfterError(t *testing.T) {
 	rep2, ret2 := l.SwitchAttestationReport(session, nonce, "switch-2")
 	require.Equal(t, ErrorInvalidUUID, ret2)
 	require.Nil(t, rep2)
+
+	// Third call succeeds so lastRC is Success again.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, lib *library) Return {
+		lib.handleAttestationReportCallback([]uint8{0xCC, 0xDD}, Success)
+		return Success
+	}
+	rep3, ret3 := l.SwitchAttestationReport(session, nonce, "switch-3")
+	require.Equal(t, Success, ret3)
+	require.Equal(t, []uint8{0xCC, 0xDD}, rep3)
+
+	// Fourth call returns Success from observe without invoking the callback; must fail closed.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, _ *library) Return {
+		return Success
+	}
+	rep4, ret4 := l.SwitchAttestationReport(session, nonce, "switch-4")
+	require.Equal(t, ErrorUnspecified, ret4)
+	require.Nil(t, rep4)
 }
 
 func TestSwitchAttestationCertificateChain(t *testing.T) {
@@ -837,6 +870,15 @@ func TestSwitchAttestationCertificateChain(t *testing.T) {
 			wantRet: ErrorUnspecified,
 		},
 		{
+			name:    "observe_error_after_successful_callback",
+			session: &Session{},
+			mockCertificateChainBinding: func(session *Session, path string, l *library) Return {
+				l.handleAttestationCertificateChainCallback([]uint8{1, 2}, Success)
+				return ErrorInvalidUUID
+			},
+			wantRet: ErrorInvalidUUID,
+		},
+		{
 			name:    "callback_error_with_observe_success",
 			session: &Session{},
 			mockCertificateChainBinding: func(session *Session, path string, l *library) Return {
@@ -871,7 +913,11 @@ func TestSwitchAttestationCertificateChain(t *testing.T) {
 			require.Equal(t, tc.wantRet, ret)
 			if tc.wantRet == Success {
 				want := append([]uint8(nil), tc.wantAttestationCertChain...)
-				successCertChain[0] = 0 // Mutate source backing array to verify deep copy.
+				if len(successCertChain) > 0 {
+					orig := successCertChain[0]
+					successCertChain[0] = 0 // Mutate source backing array to verify deep copy.
+					defer func() { successCertChain[0] = orig }()
+				}
 				if !reflect.DeepEqual(want, attestationCertChain) {
 					t.Fatal("attestationCertChain is not a deep copy")
 				}
@@ -906,4 +952,21 @@ func TestSwitchAttestationCertificateChainNoStaleSliceAfterError(t *testing.T) {
 	cert2, ret2 := l.SwitchAttestationCertificateChain(session, "switch-2")
 	require.Equal(t, ErrorInvalidUUID, ret2)
 	require.Nil(t, cert2)
+
+	// Third call succeeds so lastRC is Success again.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, lib *library) Return {
+		lib.handleAttestationCertificateChainCallback([]uint8{0xEE, 0xFF}, Success)
+		return Success
+	}
+	cert3, ret3 := l.SwitchAttestationCertificateChain(session, "switch-3")
+	require.Equal(t, Success, ret3)
+	require.Equal(t, []uint8{0xEE, 0xFF}, cert3)
+
+	// Fourth call returns Success from observe without invoking the callback; must fail closed.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, _ *library) Return {
+		return Success
+	}
+	cert4, ret4 := l.SwitchAttestationCertificateChain(session, "switch-4")
+	require.Equal(t, ErrorUnspecified, ret4)
+	require.Nil(t, cert4)
 }

@@ -46,6 +46,7 @@ static void device_architecture_callback_c(nscq_uuid_t* device, nscq_rc_t rc, ns
   nscqDeviceArchitectureCallback(arch, rc, (uintptr_t)user_data);
 }
 
+// Non-zero NSCQ return codes (both errors and warnings) fail closed.
 static void device_attestation_report_callback_c(nscq_uuid_t* device, nscq_rc_t rc, nscq_attestation_report_t report, void* user_data) {
 	if (rc != NSCQ_RC_SUCCESS) {
     nscqDeviceAttestationReportCallback(NULL, rc, (uintptr_t)user_data);
@@ -62,7 +63,7 @@ static void device_attestation_certificate_chain_callback_c(nscq_uuid_t* device,
   nscqDeviceAttestationCertificateChainCallback(&certificate, rc, (uintptr_t)user_data);
 }
 
-// This C helper function remains the same. It correctly passes our C callback to the library.
+// Passes our C callback and cgo.Handle (as uintptr_t user_data) to the library.
 static nscq_rc_t nscq_session_path_observe_pcie_mode(nscq_session_t session, const char* path, uintptr_t user_data) {
 	// We pass our C callback 'pcie_mode_callback_c'.
 	return nscq_session_path_observe(session, path, (nscq_fn_t)pcie_mode_callback_c, (void*)user_data, 0);
@@ -85,14 +86,16 @@ static nscq_rc_t nscq_session_path_observe_attestation_certificate_chain(nscq_se
 	return nscq_session_path_observe(session, path, (nscq_fn_t)device_attestation_certificate_chain_callback_c, (void*)user_data, 0);
 }
 
-static void clobber_c_stack(uint8_t fill) {
+// Test-only hooks: Go forbids `import "C"` in *_test.go files, and the static
+// C callback wrappers above must share this cgo preamble; used by nscq_test.go.
+static __attribute__((noinline)) void clobber_c_stack(uint8_t fill) {
 	volatile uint8_t buf[16384];
 	for (size_t i = 0; i < sizeof(buf); i++) {
 		buf[i] = fill;
 	}
 }
 
-static void call_report_callback_c(nscq_rc_t rc, uint32_t size, uint8_t fill, uintptr_t user_data) {
+static __attribute__((noinline)) void call_report_callback_c(nscq_rc_t rc, uint32_t size, uint8_t fill, uintptr_t user_data) {
 	nscq_attestation_report_t report;
 	memset(&report, 0, sizeof(report));
 	report.report_size = size;
@@ -106,7 +109,7 @@ static void call_report_callback_c_and_clobber(nscq_rc_t rc, uint32_t size, uint
 	clobber_c_stack(0x55);
 }
 
-static void call_cert_callback_c(nscq_rc_t rc, uint32_t size, uint8_t fill, uintptr_t user_data) {
+static __attribute__((noinline)) void call_cert_callback_c(nscq_rc_t rc, uint32_t size, uint8_t fill, uintptr_t user_data) {
 	nscq_attestation_certificate_t cert;
 	memset(&cert, 0, sizeof(cert));
 	cert.cert_chain_size = size;
@@ -171,7 +174,7 @@ func nscqDeviceAttestationReportCallback(reportData *C.nscq_attestation_report_t
 		return
 	}
 	reportSize := uint32(reportData.report_size)
-	if reportSize > C.NSCQ_ATTESTATION_REPORT_SIZE {
+	if reportSize > maxAttestationReportSize {
 		l.handleAttestationReportCallback(nil, ErrorOverflow)
 		return
 	}
@@ -196,7 +199,7 @@ func nscqDeviceAttestationCertificateChainCallback(certificateData *C.nscq_attes
 		return
 	}
 	certChainSize := uint32(certificateData.cert_chain_size)
-	if certChainSize > C.NSCQ_CERTIFICATE_CERT_CHAIN_MAX_SIZE {
+	if certChainSize > maxAttestationCertChainSize {
 		l.handleAttestationCertificateChainCallback(nil, ErrorOverflow)
 		return
 	}
@@ -278,14 +281,15 @@ func sessionPathObserveAttestationCertificateChainImpl(session *Session, path st
 }
 
 func lookupHandle(h uintptr) *library {
-	// 1. Convert the uintptr back to a cgo.Handle
+	// Guard against NULL user_data from C; cgo.Handle(0).Value() panics.
+	// Callbacks are synchronous, so deleted non-zero handles are unreachable while active.
+	if h == 0 {
+		return nil
+	}
 	handle := cgo.Handle(h)
 
-	// 2. Get the Go object back from the handle (type assertion is usually needed)
-	// We assume the object is always *library.
 	l, ok := handle.Value().(*library)
 	if !ok {
-		// Handle error: invalid handle or wrong type
 		return nil
 	}
 	return l
@@ -296,6 +300,7 @@ const (
 	maxAttestationCertChainSize = uint32(C.NSCQ_CERTIFICATE_CERT_CHAIN_MAX_SIZE)
 )
 
+// Test-only hooks: Go forbids `import "C"` in *_test.go files; used by nscq_test.go.
 func invokeReportCallbackCAndClobber(rc Return, size uint32, fill uint8, handle uintptr) {
 	C.call_report_callback_c_and_clobber(C.nscq_rc_t(rc), C.uint32_t(size), C.uint8_t(fill), C.uintptr_t(handle))
 }
