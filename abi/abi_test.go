@@ -16,12 +16,14 @@ package abi
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
 	testdata "github.com/google/go-nvattest-tools/testing/testdata"
+	"google.golang.org/protobuf/testing/protocmp"
 )
 
 func ExampleRawAttestationReportToProto() {
@@ -942,5 +944,370 @@ func TestParseFeatureFlag(t *testing.T) {
 				t.Errorf("ParseFeatureFlag(%v) = %q, want: %q", tc.attestationReport, got, tc.want)
 			}
 		})
+	}
+}
+
+func makeNVDAODContainerHeader(profile uint16, major, minor uint8) []byte {
+	hdr := make([]byte, NVDAODContainerHeaderSize)
+	copy(hdr[:NVDAODContainerMagicSize], NVDAODContainerMagic)
+	binary.LittleEndian.PutUint16(hdr[NVDAODContainerProfileOffset:NVDAODContainerProfileOffset+NVDAODContainerProfileSize], profile)
+	hdr[NVDAODContainerMajorOffset] = major
+	hdr[NVDAODContainerMinorOffset] = minor
+	return hdr
+}
+
+func makeTypedTLV(dataType, valueType uint16, payload []byte) []byte {
+	buf := make([]byte, TypedTLVHeaderSize+len(payload))
+	binary.LittleEndian.PutUint16(buf[0:2], dataType)
+	binary.LittleEndian.PutUint16(buf[2:4], valueType)
+	binary.LittleEndian.PutUint16(buf[4:6], uint16(len(payload)))
+	copy(buf[6:], payload)
+	return buf
+}
+
+func makeLegacyTLV(dataType uint16, payload []byte) []byte {
+	buf := make([]byte, OpaqueDataHeaderSize+len(payload))
+	binary.LittleEndian.PutUint16(buf[0:2], dataType)
+	binary.LittleEndian.PutUint16(buf[2:4], uint16(len(payload)))
+	copy(buf[4:], payload)
+	return buf
+}
+
+func TestParseOpaqueDataNvdaodHeaderAndVersioning(t *testing.T) {
+	parser := &gpuOpaqueDataParser{}
+
+	t.Run("valid_nvdaod_with_known_and_unknown_typed_fields", func(t *testing.T) {
+		var blob []byte
+		blob = append(blob, makeNVDAODContainerHeader(0, 2, 0)...)
+		blob = append(blob, makeTypedTLV(3, 0x0086, []byte("620.12\x00"))...)
+		blob = append(blob, makeTypedTLV(37, MinSvnOpaqueValueType, []byte{0x03, 0x00})...)
+		// Legacy field 34 with value > 2 is ignored when NVDAOD header is present.
+		blob = append(blob, makeTypedTLV(34, 0x0086, []byte{0x99, 0x00})...)
+
+		od, err := parser.ParseOpaqueData(blob, len(blob))
+		if err != nil {
+			t.Fatalf("ParseOpaqueData() unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(&pb.OpaqueDataFormatVersion{Major: 2, Minor: 0}, od.GetFormatVersion(), protocmp.Transform()); diff != "" {
+			t.Errorf("FormatVersion diff (-want +got):\n%s", diff)
+		}
+		if len(od.GetOpaqueFieldData()) != 3 {
+			t.Fatalf("len(OpaqueFieldData) = %d, want 3", len(od.GetOpaqueFieldData()))
+		}
+
+		driverField := od.GetOpaqueFieldData()[0]
+		if driverField.GetDataType() != pb.OpaqueDataType_OPAQUE_FIELD_ID_DRIVER_VERSION || driverField.GetRawDataType() != 3 || driverField.GetValueType() != 0x0086 {
+			t.Errorf("driverField = %+v, want DataType=DRIVER_VERSION, RawDataType=3, ValueType=0x86", driverField)
+		}
+
+		unknownField := od.GetOpaqueFieldData()[1]
+		if unknownField.GetDataType() != pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED || unknownField.GetRawDataType() != 37 || unknownField.GetValueType() != MinSvnOpaqueValueType || !bytes.Equal(unknownField.GetValue(), []byte{0x03, 0x00}) {
+			t.Errorf("unknownField = %+v, want DataType=UNSPECIFIED, RawDataType=37, ValueType=0x87, Value=[3 0]", unknownField)
+		}
+	})
+
+	t.Run("nvdaod_unsupported_profile", func(t *testing.T) {
+		blob := makeNVDAODContainerHeader(1, 2, 0)
+		_, err := parser.ParseOpaqueData(blob, len(blob))
+		wantErr := &UnsupportedOpaqueDataProfileError{Profile: 1}
+		if diff := cmp.Diff(wantErr, err); diff != "" {
+			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
+		}
+	})
+
+	t.Run("nvdaod_unsupported_major_version", func(t *testing.T) {
+		blob := makeNVDAODContainerHeader(0, 3, 0)
+		_, err := parser.ParseOpaqueData(blob, len(blob))
+		wantErr := &UnsupportedOpaqueDataVersionError{Version: 3, Max: MaxOpaqueDataVersion}
+		if diff := cmp.Diff(wantErr, err); diff != "" {
+			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
+		}
+	})
+
+	t.Run("nvdaod_truncated_typed_tlv_header", func(t *testing.T) {
+		blob := append(makeNVDAODContainerHeader(0, 2, 0), 0x03, 0x00, 0x86, 0x00)
+		_, err := parser.ParseOpaqueData(blob, len(blob))
+		wantErr := &IncorrectLengthError{Context: "opaque field header", Expected: TypedTLVHeaderSize, Actual: 4}
+		if diff := cmp.Diff(wantErr, err); diff != "" {
+			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
+		}
+	})
+
+	t.Run("nvdaod_header_with_version_0_and_no_fields", func(t *testing.T) {
+		blob := makeNVDAODContainerHeader(0, 0, 0)
+		od, err := parser.ParseOpaqueData(blob, len(blob))
+		if err != nil {
+			t.Fatalf("ParseOpaqueData() unexpected error: %v", err)
+		}
+		// The format version must be set even if all of its fields are zero, because its
+		// presence is what marks the NVDAOD format.
+		if od.GetFormatVersion() == nil {
+			t.Errorf("FormatVersion = nil, want non-nil")
+		}
+	})
+
+	t.Run("nvdaod_duplicate_type_id", func(t *testing.T) {
+		// A second copy with a lower SVN must not be accepted: a reader that takes the first
+		// copy and a reader that takes the last copy would see different SVNs.
+		var blob []byte
+		blob = append(blob, makeNVDAODContainerHeader(0, 2, 0)...)
+		blob = append(blob, makeTypedTLV(37, MinSvnOpaqueValueType, []byte{0x05, 0x00})...)
+		blob = append(blob, makeTypedTLV(3, 0x0086, []byte("620.12\x00"))...)
+		blob = append(blob, makeTypedTLV(37, MinSvnOpaqueValueType, []byte{0x01, 0x00})...)
+		_, err := parser.ParseOpaqueData(blob, len(blob))
+		wantErr := &DuplicateOpaqueDataTypeError{DataType: 37}
+		if diff := cmp.Diff(wantErr, err); diff != "" {
+			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
+		}
+	})
+
+	t.Run("legacy_duplicate_version_first_unsupported", func(t *testing.T) {
+		blob := append(makeLegacyTLV(34, []byte{0x99, 0x00}), makeLegacyTLV(34, []byte{0x01, 0x00})...)
+		_, err := parser.ParseOpaqueData(blob, len(blob))
+		wantErr := &DuplicateOpaqueDataTypeError{DataType: 34}
+		if diff := cmp.Diff(wantErr, err); diff != "" {
+			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
+		}
+	})
+
+	t.Run("legacy_duplicate_version_last_unsupported", func(t *testing.T) {
+		blob := append(makeLegacyTLV(34, []byte{0x01, 0x00}), makeLegacyTLV(34, []byte{0x99, 0x00})...)
+		_, err := parser.ParseOpaqueData(blob, len(blob))
+		wantErr := &DuplicateOpaqueDataTypeError{DataType: 34}
+		if diff := cmp.Diff(wantErr, err); diff != "" {
+			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
+		}
+	})
+
+	t.Run("legacy_duplicate_unknown_type_id", func(t *testing.T) {
+		blob := append(makeLegacyTLV(999, []byte{0x01}), makeLegacyTLV(999, []byte{0x01})...)
+		_, err := parser.ParseOpaqueData(blob, len(blob))
+		wantErr := &DuplicateOpaqueDataTypeError{DataType: 999}
+		if diff := cmp.Diff(wantErr, err); diff != "" {
+			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
+		}
+	})
+
+	t.Run("legacy_version_within_bounds", func(t *testing.T) {
+		blob := makeLegacyTLV(34, []byte{0x02, 0x00})
+		od, err := parser.ParseOpaqueData(blob, len(blob))
+		if err != nil {
+			t.Fatalf("ParseOpaqueData() unexpected error: %v", err)
+		}
+		if od.GetFormatVersion() != nil {
+			t.Errorf("FormatVersion = %+v, want nil for the legacy format", od.GetFormatVersion())
+		}
+	})
+
+	t.Run("legacy_unsupported_version", func(t *testing.T) {
+		blob := makeLegacyTLV(34, []byte{0x03, 0x00})
+		_, err := parser.ParseOpaqueData(blob, len(blob))
+		wantErr := &UnsupportedOpaqueDataVersionError{Version: 3, Max: MaxOpaqueDataVersion}
+		if diff := cmp.Diff(wantErr, err); diff != "" {
+			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
+		}
+	})
+
+	t.Run("legacy_version_too_long", func(t *testing.T) {
+		blob := makeLegacyTLV(34, make([]byte, MaxOpaqueDataVersionSize+1))
+		_, err := parser.ParseOpaqueData(blob, len(blob))
+		wantErr := &IncorrectLengthError{Context: "opaque data version", Expected: MaxOpaqueDataVersionSize, Actual: MaxOpaqueDataVersionSize + 1}
+		if diff := cmp.Diff(wantErr, err); diff != "" {
+			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
+		}
+	})
+}
+
+func TestOpaqueDataVersion(t *testing.T) {
+	versionField := func(value []byte) *pb.OpaqueFieldData {
+		return &pb.OpaqueFieldData{
+			DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_OPAQUE_DATA_VERSION,
+			RawDataType: 34,
+			Data:        &pb.OpaqueFieldData_Value{Value: value},
+		}
+	}
+
+	testcases := []struct {
+		name    string
+		od      *pb.OpaqueData
+		want    uint64
+		wantErr error
+	}{
+		{
+			name: "nil_opaque_data",
+			od:   nil,
+			want: 0,
+		},
+		{
+			name: "legacy_without_version_field",
+			od: &pb.OpaqueData{OpaqueFieldData: []*pb.OpaqueFieldData{
+				{DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_DRIVER_VERSION, RawDataType: 3, Data: &pb.OpaqueFieldData_Value{Value: []byte("620.12")}},
+			}},
+			want: 0,
+		},
+		{
+			name: "legacy_version_field",
+			od:   &pb.OpaqueData{OpaqueFieldData: []*pb.OpaqueFieldData{versionField([]byte{0x01, 0x00})}},
+			want: 1,
+		},
+		{
+			name: "legacy_version_field_is_little_endian",
+			od:   &pb.OpaqueData{OpaqueFieldData: []*pb.OpaqueFieldData{versionField([]byte{0x02, 0x01})}},
+			want: 0x0102,
+		},
+		{
+			name: "legacy_version_field_empty",
+			od:   &pb.OpaqueData{OpaqueFieldData: []*pb.OpaqueFieldData{versionField(nil)}},
+			want: 0,
+		},
+		{
+			name: "legacy_version_field_max_size_does_not_wrap",
+			od:   &pb.OpaqueData{OpaqueFieldData: []*pb.OpaqueFieldData{versionField([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})}},
+			want: 0xffffffffffffffff,
+		},
+		{
+			name:    "legacy_version_field_too_long",
+			od:      &pb.OpaqueData{OpaqueFieldData: []*pb.OpaqueFieldData{versionField(make([]byte, MaxOpaqueDataVersionSize+1))}},
+			wantErr: &IncorrectLengthError{Context: "opaque data version", Expected: MaxOpaqueDataVersionSize, Actual: MaxOpaqueDataVersionSize + 1},
+		},
+		{
+			name: "header_version",
+			od:   &pb.OpaqueData{FormatVersion: &pb.OpaqueDataFormatVersion{Major: 2, Minor: 1}},
+			want: 2,
+		},
+		{
+			name: "header_version_takes_priority_over_version_field",
+			od: &pb.OpaqueData{
+				FormatVersion:   &pb.OpaqueDataFormatVersion{Major: 2},
+				OpaqueFieldData: []*pb.OpaqueFieldData{versionField([]byte{0x99, 0x00})},
+			},
+			want: 2,
+		},
+		{
+			name: "header_version_0_takes_priority_over_version_field",
+			od: &pb.OpaqueData{
+				FormatVersion:   &pb.OpaqueDataFormatVersion{},
+				OpaqueFieldData: []*pb.OpaqueFieldData{versionField([]byte{0x01, 0x00})},
+			},
+			want: 0,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := OpaqueDataVersion(tc.od)
+			if diff := cmp.Diff(tc.wantErr, err); diff != "" {
+				t.Fatalf("OpaqueDataVersion() error diff (-want +got): %s", diff)
+			}
+			if got != tc.want {
+				t.Errorf("OpaqueDataVersion() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOpaqueDataVersionRealReports(t *testing.T) {
+	testcases := []struct {
+		name string
+		data []byte
+		want uint64
+	}{
+		{name: "legacy_spt_report_without_version_field", data: testdata.RawGpuAttestationReportTestData.RawAttestationReport, want: 0},
+		{name: "legacy_mpt_report_with_version_field", data: testdata.MptAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(), want: 1},
+		{name: "nvdaod_report", data: testdata.NvdaodGpuAttestationReport, want: 2},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := RawAttestationReportToProto(tc.data, GPU)
+			if err != nil {
+				t.Fatalf("RawAttestationReportToProto() unexpected error: %v", err)
+			}
+			got, err := OpaqueDataVersion(report.GetSpdmMeasurementResponse().GetOpaqueData())
+			if err != nil {
+				t.Fatalf("OpaqueDataVersion() unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("OpaqueDataVersion() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractOpaqueFieldByRawType(t *testing.T) {
+	fields := []*pb.OpaqueFieldData{
+		{
+			DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_DRIVER_VERSION,
+			RawDataType: 3,
+			ValueType:   0x0086,
+			Data:        &pb.OpaqueFieldData_Value{Value: []byte("620.12")},
+		},
+		{
+			DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+			RawDataType: 37,
+			ValueType:   MinSvnOpaqueValueType,
+			Data:        &pb.OpaqueFieldData_Value{Value: []byte{0x05, 0x00}},
+		},
+	}
+	rawZeroField := &pb.OpaqueFieldData{
+		DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+		RawDataType: 0,
+		ValueType:   MinSvnOpaqueValueType,
+		Data:        &pb.OpaqueFieldData_Value{Value: []byte{0x07, 0x00}},
+	}
+
+	if got := ExtractOpaqueFieldByRawType(fields, 37); got == nil || !bytes.Equal(got.GetValue(), []byte{0x05, 0x00}) {
+		t.Errorf("ExtractOpaqueFieldByRawType(fields, 37) = %v, want [5 0]", got)
+	}
+	if got := ExtractOpaqueFieldByRawType(fields, 3); got == nil || !bytes.Equal(got.GetValue(), []byte("620.12")) {
+		t.Errorf("ExtractOpaqueFieldByRawType(fields, 3) = %v, want \"620.12\"", got)
+	}
+	// Type ID 6 maps to VBIOS_VERSION, but no field has the raw type ID 6.
+	if got := ExtractOpaqueFieldByRawType(fields, 6); got != nil {
+		t.Errorf("ExtractOpaqueFieldByRawType(fields, 6) = %v, want nil", got)
+	}
+	if got := ExtractOpaqueFieldByRawType(fields, 999); got != nil {
+		t.Errorf("ExtractOpaqueFieldByRawType(fields, 999) = %v, want nil", got)
+	}
+	if got := ExtractOpaqueFieldByRawType(nil, 37); got != nil {
+		t.Errorf("ExtractOpaqueFieldByRawType(nil, 37) = %v, want nil", got)
+	}
+	// Type ID 0 is matched like any other type ID.
+	if got := ExtractOpaqueFieldByRawType(fields, 0); got != nil {
+		t.Errorf("ExtractOpaqueFieldByRawType(fields, 0) = %v, want nil", got)
+	}
+	if got := ExtractOpaqueFieldByRawType(append(fields, rawZeroField), 0); got != rawZeroField {
+		t.Errorf("ExtractOpaqueFieldByRawType(fields with raw type 0, 0) = %v, want %v", got, rawZeroField)
+	}
+}
+
+func TestRawAttestationReportToProtoNvdaodTranscript(t *testing.T) {
+	report, err := RawAttestationReportToProto(testdata.NvdaodGpuAttestationReport, GPU)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto() unexpected error: %v", err)
+	}
+
+	od := report.GetSpdmMeasurementResponse().GetOpaqueData()
+	if diff := cmp.Diff(&pb.OpaqueDataFormatVersion{Major: 2, Minor: 0}, od.GetFormatVersion(), protocmp.Transform()); diff != "" {
+		t.Errorf("FormatVersion diff (-want +got):\n%s", diff)
+	}
+
+	fields := od.GetOpaqueFieldData()
+	if len(fields) != 17 {
+		t.Fatalf("len(OpaqueFieldData) = %d, want 17", len(fields))
+	}
+
+	driverVer := ExtractOpaqueValue(fields, pb.OpaqueDataType_OPAQUE_FIELD_ID_DRIVER_VERSION)
+	if !bytes.Equal(driverVer, []byte("620.12\x00")) {
+		t.Errorf("driver version = %q, want \"620.12\\x00\"", driverVer)
+	}
+
+	fspSvn := ExtractOpaqueFieldByRawType(fields, 37)
+	if fspSvn == nil || fspSvn.GetValueType() != MinSvnOpaqueValueType || !bytes.Equal(fspSvn.GetValue(), []byte{0x00, 0x00}) {
+		t.Errorf("FSP_UCODE_SVN (type 37) = %+v, want ValueType=0x87, Value=[0 0]", fspSvn)
+	}
+
+	mode, err := ParseFeatureFlag(report)
+	if err != nil || mode != SPTMode {
+		t.Errorf("ParseFeatureFlag() = %q, %v; want %q, nil", mode, err, SPTMode)
 	}
 }

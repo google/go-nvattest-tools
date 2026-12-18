@@ -38,6 +38,8 @@ func FuzzRawAttestationReportToProto(f *testing.F) {
 		f.Add(isSwitch, td.RawAttestationReport[:SpdmRequestSize])
 		f.Add(isSwitch, td.RawAttestationReport[:SpdmRequestSize+SpdmMeasurementResponseHeaderSize])
 	}
+	// A GPU report whose opaque data has the NVDAOD container header and typed TLV fields.
+	f.Add(false, testdata.NvdaodGpuAttestationReport)
 	for _, gpu := range testdata.MptAttestationDataSet.GpuAttestationQuote.GetGpuInfos() {
 		f.Add(false, gpu.GetAttestationReport())
 	}

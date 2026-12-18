@@ -5,8 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/google/go-nvattest-tools/abi"
@@ -34,14 +34,11 @@ func ValidateModes(quote *pb.GpuAttestationQuote, expectedMode string) error {
 
 		// 1.1 Skip if the version is not available or is less than 1. Older opaque data versions
 		// do not contain the feature flags required to determine the attestation mode.
-		versionBytes := abi.ExtractOpaqueValue(report.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData(), pb.OpaqueDataType_OPAQUE_FIELD_ID_OPAQUE_DATA_VERSION)
-		if len(versionBytes) < 1 {
-			continue
+		version, err := abi.OpaqueDataVersion(report.GetSpdmMeasurementResponse().GetOpaqueData())
+		if err != nil {
+			return fmt.Errorf("failed to get opaque data version for GPU %v: %w", gpuInfo.GetUuid(), err)
 		}
-		versionStr := string(versionBytes)
-		parts := strings.Split(versionStr, ".")
-		major, err := strconv.Atoi(parts[0])
-		if err != nil || major < 1 {
+		if version < 1 {
 			continue
 		}
 
@@ -76,9 +73,12 @@ func readFieldAsLittleEndian(data []byte) string {
 	return result.String()
 }
 
+// ErrInvalidVBIOSVersion is returned when a GPU VBIOS version field has an invalid length.
+var ErrInvalidVBIOSVersion = errors.New("invalid GPU VBIOS version length")
+
 // FormatVbiosVersion formats the VBIOS version field of an attestation report.
-// For abi.GPU, version must have an even length of at least 2 bytes, and the result is
-// dot-separated hex bytes, for example "96.00.9f.00.01".
+// For abi.GPU, version must have an even length of at least 2 bytes (otherwise it wraps
+// ErrInvalidVBIOSVersion), and the result is dot-separated hex bytes, for example "96.00.9f.00.01".
 // For abi.SWITCH, the result is version as a string.
 // For other modes, it returns *abi.UnsupportedAttestationTypeError.
 func FormatVbiosVersion(version []byte, mode abi.AttestationType) (string, error) {
@@ -101,7 +101,7 @@ func formatGpuVbiosVersion(version []byte) (string, error) {
 	// NVIDIA does not check this length, but an odd length gives an odd-length version,
 	// and every known RIM file ID has a 10-hex-character version.
 	if len(version) < 2 || len(version)%2 != 0 {
-		return "", fmt.Errorf("invalid GPU VBIOS version length %d: want an even number of bytes, at least 2", len(version))
+		return "", fmt.Errorf("%w %d: want an even number of bytes, at least 2", ErrInvalidVBIOSVersion, len(version))
 	}
 	value := readFieldAsLittleEndian(version)
 
@@ -247,4 +247,19 @@ var DriverGoldenMeasurements = func(rimData RIMExtractor) ([]rim.GoldenMeasureme
 // VbiosGoldenMeasurements returns the golden measurements for the GPU/Switch device VBIOS.
 var VbiosGoldenMeasurements = func(rimData RIMExtractor) ([]rim.GoldenMeasurement, error) {
 	return rimData.Measurements("vbios", hashFunctionNamespace)
+}
+
+// OpaqueRecordExtractor is an interface for extracting opaque data records from a RIM.
+type OpaqueRecordExtractor interface {
+	OpaqueRecords() ([]rim.OpaqueRecord, error)
+}
+
+// DriverOpaqueRecords returns the opaque data records (such as MIN_SVN) for the GPU device driver.
+var DriverOpaqueRecords = func(rimData OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+	return rimData.OpaqueRecords()
+}
+
+// VbiosOpaqueRecords returns the opaque data records (such as MIN_SVN) for the GPU device VBIOS.
+var VbiosOpaqueRecords = func(rimData OpaqueRecordExtractor) ([]rim.OpaqueRecord, error) {
+	return rimData.OpaqueRecords()
 }
