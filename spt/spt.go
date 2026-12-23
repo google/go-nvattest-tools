@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
+	"github.com/google/go-nvattest-tools/server/utility"
 	"github.com/google/go-nvattest-tools/server/validate"
 	"github.com/google/go-nvattest-tools/server/verify"
 )
@@ -34,7 +35,12 @@ func VerifyGpuQuote(ctx context.Context, gpuInfo *pb.GpuInfo, opts Options) (*pb
 		return nil, fmt.Errorf("GPU UUID %q: %w", gpuInfo.GetUuid(), err)
 	}
 
-	// 2. validate the attestation report.
+	// 2. reject BMSAI-mode reports after the report signature has been verified.
+	if err := utility.RejectBMSAIMode(gpuInfo.GetAttestationReport()); err != nil {
+		return nil, fmt.Errorf("GPU UUID %q: %w", gpuInfo.GetUuid(), err)
+	}
+
+	// 3. validate the attestation report.
 	// Set the driver and VBIOS versions based on the GPU info.
 	opts.Validation.DriverVersion = gpuInfo.GetDriverVersion()
 	opts.Validation.VBiosVersion = gpuInfo.GetVbiosVersion()

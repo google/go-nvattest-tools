@@ -18,6 +18,30 @@ const hashFunctionNamespace = "http://www.w3.org/2001/04/xmlenc#sha384"
 
 var parseAttestationReport = abi.RawAttestationReportToProto
 
+// ErrBMSAIModeUnsupported is returned when a non-BMSAI verifier encounters a BMSAI-mode report.
+var ErrBMSAIModeUnsupported = errors.New("BMSAI mode requires the BMSAI verifier")
+
+// RejectBMSAIMode returns an error wrapping ErrBMSAIModeUnsupported if rawReport parses as
+// a GPU attestation report whose feature flag mode is abi.BMSAIMode.
+//
+// If rawReport cannot be parsed, has no feature flag, has an unknown or malformed feature
+// flag, or parses to any mode other than abi.BMSAIMode, RejectBMSAIMode returns nil so
+// callers preserve their existing behaviour for all non-BMSAI reports.
+func RejectBMSAIMode(rawReport []byte) error {
+	report, err := parseAttestationReport(rawReport, abi.GPU)
+	if err != nil {
+		return nil
+	}
+	mode, err := abi.ParseFeatureFlag(report)
+	if err != nil {
+		return nil
+	}
+	if mode == abi.BMSAIMode {
+		return fmt.Errorf("attestation report is in %s mode: %w", abi.BMSAIMode, ErrBMSAIModeUnsupported)
+	}
+	return nil
+}
+
 // ValidateModes validates the attestation modes of all GPUs in the quote.
 func ValidateModes(quote *pb.GpuAttestationQuote, expectedMode string) error {
 	// 1. Optimization: No need to loop if there is 0 or 1 GPU.

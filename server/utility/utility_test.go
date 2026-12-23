@@ -945,3 +945,122 @@ func TestOpaqueRecords(t *testing.T) {
 		})
 	}
 }
+
+// TestRejectBMSAIMode verifies that RejectBMSAIMode rejects only reports whose feature flag
+// parses to BMSAI and returns nil for all other real, unparseable, unknown-flag, or malformed-flag inputs.
+func TestRejectBMSAIMode(t *testing.T) {
+	realCases := []struct {
+		name      string
+		rawReport []byte
+		wantErr   bool
+	}{
+		{
+			name:      "real_bmsai_single_gpu",
+			rawReport: testdata.BmsaiSingleGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(),
+			wantErr:   true,
+		},
+		{
+			name:      "real_bmsai_multi_gpu_0",
+			rawReport: testdata.BmsaiMultiGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(),
+			wantErr:   true,
+		},
+		{
+			name:      "real_spt_report",
+			rawReport: testdata.RawGpuAttestationReportTestData.RawAttestationReport,
+		},
+		{
+			name:      "real_mpt_report",
+			rawReport: testdata.MptAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(),
+		},
+		{
+			name:      "real_ppcie_report",
+			rawReport: testdata.PpcieAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(),
+		},
+		{
+			name:      "real_nvdaod_spt_report",
+			rawReport: testdata.NvdaodGpuAttestationReport,
+		},
+		{
+			name:      "empty_report_bytes",
+			rawReport: nil,
+		},
+		{
+			name:      "unparseable_report_bytes",
+			rawReport: []byte("not-a-valid-spdm-report"),
+		},
+	}
+
+	for _, tc := range realCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := RejectBMSAIMode(tc.rawReport)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("RejectBMSAIMode() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantErr && !errors.Is(err, ErrBMSAIModeUnsupported) {
+				t.Errorf("RejectBMSAIMode() error = %v, want errors.Is(_, ErrBMSAIModeUnsupported)", err)
+			}
+		})
+	}
+
+	syntheticCases := []struct {
+		name    string
+		report  *pb.AttestationReport
+		wantErr bool
+	}{
+		{
+			name:   "absent_feature_flag",
+			report: createAttestationReport("\x01\x00", 255),
+		},
+		{
+			name:   "unknown_feature_flag",
+			report: createAttestationReport("\x01\x00", 99),
+		},
+		{
+			name: "malformed_feature_flag_too_long",
+			report: &pb.AttestationReport{
+				SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
+					OpaqueData: &pb.OpaqueData{
+						OpaqueFieldData: []*pb.OpaqueFieldData{{
+							DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+							Data:     &pb.OpaqueFieldData_Value{Value: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}},
+						}},
+					},
+				},
+			},
+		},
+		{
+			name:   "ppcie_feature_flag",
+			report: createAttestationReport("\x01\x00", 2),
+		},
+		{
+			name:   "thv_feature_flag",
+			report: createAttestationReport("\x03\x00", 3),
+		},
+		{
+			name:   "tdisp_spt_feature_flag",
+			report: createAttestationReport("\x03\x00", 4),
+		},
+		{
+			name:    "bmsai_feature_flag",
+			report:  createAttestationReport("\x03\x00", 5),
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range syntheticCases {
+		t.Run(tc.name, func(t *testing.T) {
+			origParse := parseAttestationReport
+			t.Cleanup(func() { parseAttestationReport = origParse })
+			parseAttestationReport = func([]byte, abi.AttestationType) (*pb.AttestationReport, error) {
+				return tc.report, nil
+			}
+			err := RejectBMSAIMode([]byte("synthetic"))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("RejectBMSAIMode() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantErr && !errors.Is(err, ErrBMSAIModeUnsupported) {
+				t.Errorf("RejectBMSAIMode() error = %v, want errors.Is(_, ErrBMSAIModeUnsupported)", err)
+			}
+		})
+	}
+}
