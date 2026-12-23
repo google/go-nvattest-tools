@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-nvattest-tools/abi"
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
 	"github.com/google/go-nvattest-tools/server/rim"
@@ -941,6 +942,883 @@ func TestOpaqueRecords(t *testing.T) {
 		t.Run(f.name+"/rim_without_root", func(t *testing.T) {
 			if _, err := f.fn(&rim.Data{}); !errors.Is(err, rim.ErrRootElementNil) {
 				t.Errorf("%s() error = %v, want %v", f.name, err, rim.ErrRootElementNil)
+			}
+		})
+	}
+}
+
+// TestRejectBMSAIMode verifies that RejectBMSAIMode rejects only reports whose feature flag
+// parses to BMSAI and returns nil for all other real, unparseable, unknown-flag, or malformed-flag inputs.
+func TestRejectBMSAIMode(t *testing.T) {
+	realCases := []struct {
+		name      string
+		rawReport []byte
+		wantErr   bool
+	}{
+		{
+			name:      "real_bmsai_single_gpu",
+			rawReport: testdata.BmsaiSingleGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(),
+			wantErr:   true,
+		},
+		{
+			name:      "real_bmsai_multi_gpu_0",
+			rawReport: testdata.BmsaiMultiGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(),
+			wantErr:   true,
+		},
+		{
+			name:      "real_spt_report",
+			rawReport: testdata.RawGpuAttestationReportTestData.RawAttestationReport,
+		},
+		{
+			name:      "real_mpt_report",
+			rawReport: testdata.MptAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(),
+		},
+		{
+			name:      "real_ppcie_report",
+			rawReport: testdata.PpcieAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(),
+		},
+		{
+			name:      "real_nvdaod_spt_report",
+			rawReport: testdata.NvdaodGpuAttestationReport,
+		},
+		{
+			name:      "empty_report_bytes",
+			rawReport: nil,
+		},
+		{
+			name:      "unparseable_report_bytes",
+			rawReport: []byte("not-a-valid-spdm-report"),
+		},
+	}
+
+	for _, tc := range realCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := RejectBMSAIMode(tc.rawReport)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("RejectBMSAIMode() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantErr && !errors.Is(err, ErrBMSAIModeUnsupported) {
+				t.Errorf("RejectBMSAIMode() error = %v, want errors.Is(_, ErrBMSAIModeUnsupported)", err)
+			}
+		})
+	}
+
+	syntheticCases := []struct {
+		name    string
+		report  *pb.AttestationReport
+		wantErr bool
+	}{
+		{
+			name:   "absent_feature_flag",
+			report: createAttestationReport("\x01\x00", 255),
+		},
+		{
+			name:   "unknown_feature_flag",
+			report: createAttestationReport("\x01\x00", 99),
+		},
+		{
+			name: "malformed_feature_flag_too_long",
+			report: &pb.AttestationReport{
+				SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
+					OpaqueData: &pb.OpaqueData{
+						OpaqueFieldData: []*pb.OpaqueFieldData{{
+							DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+							Data:     &pb.OpaqueFieldData_Value{Value: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}},
+						}},
+					},
+				},
+			},
+		},
+		{
+			name:   "ppcie_feature_flag",
+			report: createAttestationReport("\x01\x00", 2),
+		},
+		{
+			name:   "thv_feature_flag",
+			report: createAttestationReport("\x03\x00", 3),
+		},
+		{
+			name:   "tdisp_spt_feature_flag",
+			report: createAttestationReport("\x03\x00", 4),
+		},
+		{
+			name:    "bmsai_feature_flag",
+			report:  createAttestationReport("\x03\x00", 5),
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range syntheticCases {
+		t.Run(tc.name, func(t *testing.T) {
+			origParse := parseAttestationReport
+			t.Cleanup(func() { parseAttestationReport = origParse })
+			parseAttestationReport = func([]byte, abi.AttestationType) (*pb.AttestationReport, error) {
+				return tc.report, nil
+			}
+			err := RejectBMSAIMode([]byte("synthetic"))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("RejectBMSAIMode() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantErr && !errors.Is(err, ErrBMSAIModeUnsupported) {
+				t.Errorf("RejectBMSAIMode() error = %v, want errors.Is(_, ErrBMSAIModeUnsupported)", err)
+			}
+		})
+	}
+}
+
+// TestDriverRIMFileIDBmsai tests driver RIM file ID formatting for BMSAI and non-BMSAI Blackwell reports.
+func TestDriverRIMFileIDBmsai(t *testing.T) {
+	singleReport, err := abi.RawAttestationReportToProto(testdata.BmsaiSingleGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(), abi.GPU)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto(single BMSAI) failed: %v", err)
+	}
+	multiReport, err := abi.RawAttestationReportToProto(testdata.BmsaiMultiGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(), abi.GPU)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto(multi BMSAI) failed: %v", err)
+	}
+
+	sptFlag := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte{0}},
+	}
+	mptFlag := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte{1}},
+	}
+	thvFlag := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte{3}},
+	}
+	bmsaiFlag := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte{5}},
+	}
+	unknownFlag := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte{99}},
+	}
+	malformedFlag := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}},
+	}
+	chipGB110 := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB110\x00")},
+	}
+	lowercaseChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("gb110\x00")},
+	}
+	boundaryAlnumChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("09AZaz\x00")},
+	}
+	emptyChipNulls := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte{0, 0}},
+	}
+	whitespaceChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("   ")},
+	}
+	slashChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB100/../../evil")},
+	}
+	dotdotChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB100..")},
+	}
+	hyphenChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB-100")},
+	}
+	belowDigitChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB/")},
+	}
+	aboveDigitChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB:")},
+	}
+	belowUpperChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB@")},
+	}
+	aboveUpperChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB[")},
+	}
+	belowLowerChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB`")},
+	}
+	aboveLowerChip := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_CHIP_INFO,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte("GB{")},
+	}
+
+	tests := []struct {
+		name             string
+		driverVersion    string
+		fields           []*pb.OpaqueFieldData
+		gpuArch          pb.GpuArchitectureType
+		want             string
+		wantErr          bool
+		wantErrSubstring string
+	}{
+		{
+			name:          "real_bmsai_single_gpu_gb100",
+			driverVersion: testdata.BmsaiSingleGpuDriverVersion,
+			fields:        singleReport.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData(),
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			want:          "NV_GPU_BMSAI_DRIVER_GB100_620.06",
+		},
+		{
+			name:          "real_bmsai_multi_gpu_gb110",
+			driverVersion: testdata.BmsaiMultiGpuDriverVersion,
+			fields:        multiReport.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData(),
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			want:          "NV_GPU_BMSAI_DRIVER_GB110_620.51",
+		},
+		{
+			name:          "bmsai_lowercase_chip_info_accepted",
+			driverVersion: "620.51",
+			fields:        []*pb.OpaqueFieldData{bmsaiFlag, lowercaseChip},
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			want:          "NV_GPU_BMSAI_DRIVER_gb110_620.51",
+		},
+		{
+			name:          "bmsai_boundary_alnum_chip_info_accepted",
+			driverVersion: "620.51",
+			fields:        []*pb.OpaqueFieldData{bmsaiFlag, boundaryAlnumChip},
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			want:          "NV_GPU_BMSAI_DRIVER_09AZaz_620.51",
+		},
+		{
+			name:          "blackwell_spt_uses_cc_driver_prefix",
+			driverVersion: "620.51",
+			fields:        []*pb.OpaqueFieldData{sptFlag, chipGB110},
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			want:          "NV_GPU_CC_DRIVER_GB110_620.51",
+		},
+		{
+			name:          "blackwell_mpt_uses_cc_driver_prefix",
+			driverVersion: "620.51",
+			fields:        []*pb.OpaqueFieldData{mptFlag, chipGB110},
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			want:          "NV_GPU_CC_DRIVER_GB110_620.51",
+		},
+		{
+			name:          "blackwell_thv_uses_cc_driver_prefix",
+			driverVersion: "620.51",
+			fields:        []*pb.OpaqueFieldData{thvFlag, chipGB110},
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			want:          "NV_GPU_CC_DRIVER_GB110_620.51",
+		},
+		{
+			name:          "blackwell_unknown_feature_flag_uses_cc_driver_prefix",
+			driverVersion: "620.51",
+			fields:        []*pb.OpaqueFieldData{unknownFlag, chipGB110},
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			want:          "NV_GPU_CC_DRIVER_GB110_620.51",
+		},
+		{
+			name:          "blackwell_malformed_feature_flag_uses_cc_driver_prefix",
+			driverVersion: "620.51",
+			fields:        []*pb.OpaqueFieldData{malformedFlag, chipGB110},
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			want:          "NV_GPU_CC_DRIVER_GB110_620.51",
+		},
+		{
+			name:          "hopper_ignores_bmsai_flag",
+			driverVersion: "550.90.07",
+			fields:        []*pb.OpaqueFieldData{bmsaiFlag},
+			gpuArch:       pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+			want:          "NV_GPU_DRIVER_GH100_550.90.07",
+		},
+		{
+			name:             "bmsai_missing_chip_info_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "missing chip info",
+		},
+		{
+			name:             "bmsai_null_only_chip_info_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, emptyChipNulls},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "missing chip info",
+		},
+		{
+			name:             "bmsai_whitespace_chip_info_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, whitespaceChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+		{
+			name:             "bmsai_slash_chip_info_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, slashChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+		{
+			name:             "bmsai_dotdot_chip_info_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, dotdotChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+		{
+			name:             "bmsai_hyphen_chip_info_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, hyphenChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+		{
+			name:             "bmsai_char_below_digit_0_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, belowDigitChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+		{
+			name:             "bmsai_char_above_digit_9_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, aboveDigitChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+		{
+			name:             "bmsai_char_below_upper_A_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, belowUpperChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+		{
+			name:             "bmsai_char_above_upper_Z_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, aboveUpperChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+		{
+			name:             "bmsai_char_below_lower_a_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, belowLowerChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+		{
+			name:             "bmsai_char_above_lower_z_errors",
+			driverVersion:    "620.51",
+			fields:           []*pb.OpaqueFieldData{bmsaiFlag, aboveLowerChip},
+			gpuArch:          pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			wantErr:          true,
+			wantErrSubstring: "invalid chip info",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := driverRIMFileID(tc.driverVersion, tc.fields, tc.gpuArch)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("driverRIMFileID() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				if tc.wantErrSubstring != "" && !strings.Contains(err.Error(), tc.wantErrSubstring) {
+					t.Errorf("driverRIMFileID() error = %q, want substring %q", err.Error(), tc.wantErrSubstring)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Errorf("driverRIMFileID() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestVbiosRIMFileIDWithBoardID tests VBIOS RIM file ID generation with board ID for real samples and error cases.
+func TestVbiosRIMFileIDWithBoardID(t *testing.T) {
+	singleReport, err := abi.RawAttestationReportToProto(testdata.BmsaiSingleGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(), abi.GPU)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto(single BMSAI) failed: %v", err)
+	}
+	multiGPUs := testdata.BmsaiMultiGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()
+	multiReport0, err := abi.RawAttestationReportToProto(multiGPUs[0].GetAttestationReport(), abi.GPU)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto(multi BMSAI GPU 0) failed: %v", err)
+	}
+	multiReport1, err := abi.RawAttestationReportToProto(multiGPUs[1].GetAttestationReport(), abi.GPU)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto(multi BMSAI GPU 1) failed: %v", err)
+	}
+
+	validBoardID := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x5C, 0x06, 0x00, 0x00}},
+	}
+	shortBoardID := &pb.OpaqueFieldData{
+		DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+		Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x5C}},
+	}
+
+	tests := []struct {
+		name                string
+		fields              []*pb.OpaqueFieldData
+		mode                abi.AttestationType
+		want                string
+		wantErr             bool
+		wantIsErr           error
+		wantUnsupportedType bool
+	}{
+		{
+			name:   "real_bmsai_single_gpu",
+			fields: singleReport.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData(),
+			mode:   abi.GPU,
+			want:   "NV_GPU_VBIOS_G548_0201_892_065C_9700FC0008",
+		},
+		{
+			name:   "real_bmsai_multi_gpu_0",
+			fields: multiReport0.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData(),
+			mode:   abi.GPU,
+			want:   "NV_GPU_VBIOS_G548_0301_893_076D_97108B0009",
+		},
+		{
+			name:   "real_bmsai_multi_gpu_1",
+			fields: multiReport1.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData(),
+			mode:   abi.GPU,
+			want:   "NV_GPU_VBIOS_G548_0301_893_076C_97108B0009",
+		},
+		{
+			name:                "switch_mode_unsupported",
+			fields:              append(vbiosRIMOpaqueData("G548", "0201", "892", testGPUVbiosVersion), validBoardID),
+			mode:                abi.SWITCH,
+			wantErr:             true,
+			wantUnsupportedType: true,
+		},
+		{
+			name:                "unknown_mode_unsupported",
+			fields:              append(vbiosRIMOpaqueData("G548", "0201", "892", testGPUVbiosVersion), validBoardID),
+			mode:                abi.AttestationType(99),
+			wantErr:             true,
+			wantUnsupportedType: true,
+		},
+		{
+			name:    "missing_board_id",
+			fields:  vbiosRIMOpaqueData("G548", "0201", "892", testGPUVbiosVersion),
+			mode:    abi.GPU,
+			wantErr: true,
+		},
+		{
+			name:    "invalid_board_id_length",
+			fields:  append(vbiosRIMOpaqueData("G548", "0201", "892", testGPUVbiosVersion), shortBoardID),
+			mode:    abi.GPU,
+			wantErr: true,
+		},
+		{
+			name:    "empty_project",
+			fields:  append(vbiosRIMOpaqueData("", "0201", "892", testGPUVbiosVersion), validBoardID),
+			mode:    abi.GPU,
+			wantErr: true,
+		},
+		{
+			name:    "empty_project_sku",
+			fields:  append(vbiosRIMOpaqueData("G548", "", "892", testGPUVbiosVersion), validBoardID),
+			mode:    abi.GPU,
+			wantErr: true,
+		},
+		{
+			name:    "empty_chip_sku",
+			fields:  append(vbiosRIMOpaqueData("G548", "0201", "", testGPUVbiosVersion), validBoardID),
+			mode:    abi.GPU,
+			wantErr: true,
+		},
+		{
+			name:      "invalid_vbios_version",
+			fields:    append(vbiosRIMOpaqueData("G548", "0201", "892", []byte{0x01}), validBoardID),
+			mode:      abi.GPU,
+			wantErr:   true,
+			wantIsErr: ErrInvalidVBIOSVersion,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := VbiosRIMFileIDWithBoardID(tc.fields, tc.mode)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("VbiosRIMFileIDWithBoardID() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantIsErr != nil && !errors.Is(err, tc.wantIsErr) {
+				t.Errorf("VbiosRIMFileIDWithBoardID() error = %v, want errors.Is(_, %v) = true", err, tc.wantIsErr)
+			}
+			if tc.wantUnsupportedType {
+				var typeErr *abi.UnsupportedAttestationTypeError
+				if !errors.As(err, &typeErr) {
+					t.Errorf("VbiosRIMFileIDWithBoardID() error = %v, want *abi.UnsupportedAttestationTypeError", err)
+				}
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Errorf("VbiosRIMFileIDWithBoardID() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestVbiosRIMDataBoardIDFallback verifies that vbiosRIMData falls back to the board-ID RIM ID
+// only when the plain GPU VBIOS RIM lookup fails with rim.ErrRIMNotFound.
+func TestVbiosRIMDataBoardIDFallback(t *testing.T) {
+	bmsaiReport, err := abi.RawAttestationReportToProto(testdata.BmsaiSingleGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(), abi.GPU)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto(single BMSAI) failed: %v", err)
+	}
+	switchReport, err := abi.RawAttestationReportToProto(testdata.RawSwitchAttestationReportTestData.RawAttestationReport, abi.SWITCH)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto(switch) failed: %v", err)
+	}
+	switchWithBoardIDReport := &pb.AttestationReport{
+		SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
+			OpaqueData: &pb.OpaqueData{
+				OpaqueFieldData: []*pb.OpaqueFieldData{
+					{
+						DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_VBIOS_VERSION,
+						Data:     &pb.OpaqueFieldData_Value{Value: []byte("96.10.6D.00.01")},
+					},
+					{
+						DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+						Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x5C, 0x06}},
+					},
+				},
+			},
+		},
+	}
+	noBoardIDReport := &pb.AttestationReport{
+		SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
+			OpaqueData: &pb.OpaqueData{
+				OpaqueFieldData: vbiosRIMOpaqueData("G548", "0201", "892", testGPUVbiosVersion),
+			},
+		},
+	}
+	invalidBoardIDReport := &pb.AttestationReport{
+		SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
+			OpaqueData: &pb.OpaqueData{
+				OpaqueFieldData: append(vbiosRIMOpaqueData("G548", "0201", "892", testGPUVbiosVersion), &pb.OpaqueFieldData{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x5C}},
+				}),
+			},
+		},
+	}
+
+	const (
+		plainID       = "NV_GPU_VBIOS_G548_0201_892_9700FC0008"
+		boardIDForm   = "NV_GPU_VBIOS_G548_0201_892_065C_9700FC0008"
+		customPlainID = "NV_GPU_VBIOS_G548_0201_892_0403020105"
+		switchPlainID = "NV_SWITCH_BIOS_5612_0002_890_96106D0001"
+	)
+	serverErr := errors.New("HTTP 500 internal error")
+	fallbackServerErr := errors.New("fallback HTTP 500 error")
+
+	tests := []struct {
+		name              string
+		report            *pb.AttestationReport
+		mode              abi.AttestationType
+		contentByID       map[string][]byte
+		errByID           map[string]error
+		wantRequestedIDs  []string
+		wantParsedBytes   []byte
+		wantErr           bool
+		wantIsErr         error
+		wantNotIsErr      error
+		wantErrSubstrings []string
+	}{
+		{
+			name:             "plain_hit_does_not_try_fallback",
+			report:           bmsaiReport,
+			mode:             abi.GPU,
+			contentByID:      map[string][]byte{plainID: []byte("plain-rim")},
+			wantRequestedIDs: []string{plainID},
+			wantParsedBytes:  []byte("plain-rim"),
+		},
+		{
+			name:             "plain_not_found_falls_back_to_board_id",
+			report:           bmsaiReport,
+			mode:             abi.GPU,
+			errByID:          map[string]error{plainID: fmt.Errorf("missing: %w", rim.ErrRIMNotFound)},
+			contentByID:      map[string][]byte{boardIDForm: []byte("board-id-rim")},
+			wantRequestedIDs: []string{plainID, boardIDForm},
+			wantParsedBytes:  []byte("board-id-rim"),
+		},
+		{
+			name:             "plain_other_error_never_tries_fallback",
+			report:           bmsaiReport,
+			mode:             abi.GPU,
+			errByID:          map[string]error{plainID: serverErr},
+			contentByID:      map[string][]byte{boardIDForm: []byte("board-id-rim")},
+			wantRequestedIDs: []string{plainID},
+			wantErr:          true,
+			wantIsErr:        serverErr,
+		},
+		{
+			name:             "switch_not_found_never_tries_fallback",
+			report:           switchReport,
+			mode:             abi.SWITCH,
+			errByID:          map[string]error{switchPlainID: fmt.Errorf("missing: %w", rim.ErrRIMNotFound)},
+			wantRequestedIDs: []string{switchPlainID},
+			wantErr:          true,
+			wantIsErr:        rim.ErrRIMNotFound,
+		},
+		{
+			name:             "switch_with_board_id_not_found_preserves_not_found",
+			report:           switchWithBoardIDReport,
+			mode:             abi.SWITCH,
+			errByID:          map[string]error{switchPlainID: fmt.Errorf("missing: %w", rim.ErrRIMNotFound)},
+			wantRequestedIDs: []string{switchPlainID},
+			wantErr:          true,
+			wantIsErr:        rim.ErrRIMNotFound,
+		},
+		{
+			name:   "plain_and_fallback_both_not_found",
+			report: bmsaiReport,
+			mode:   abi.GPU,
+			errByID: map[string]error{
+				plainID:     fmt.Errorf("missing plain: %w", rim.ErrRIMNotFound),
+				boardIDForm: fmt.Errorf("missing fallback: %w", rim.ErrRIMNotFound),
+			},
+			wantRequestedIDs:  []string{plainID, boardIDForm},
+			wantErr:           true,
+			wantIsErr:         rim.ErrRIMNotFound,
+			wantErrSubstrings: []string{plainID, "missing plain", boardIDForm},
+		},
+		{
+			name:   "plain_not_found_fallback_server_error",
+			report: bmsaiReport,
+			mode:   abi.GPU,
+			errByID: map[string]error{
+				plainID:     fmt.Errorf("missing plain: %w", rim.ErrRIMNotFound),
+				boardIDForm: fallbackServerErr,
+			},
+			wantRequestedIDs:  []string{plainID, boardIDForm},
+			wantErr:           true,
+			wantIsErr:         fallbackServerErr,
+			wantNotIsErr:      rim.ErrRIMNotFound,
+			wantErrSubstrings: []string{plainID, "missing plain", boardIDForm},
+		},
+		{
+			name:             "plain_not_found_missing_board_id",
+			report:           noBoardIDReport,
+			mode:             abi.GPU,
+			errByID:          map[string]error{customPlainID: fmt.Errorf("missing plain: %w", rim.ErrRIMNotFound)},
+			wantRequestedIDs: []string{customPlainID},
+			wantErr:          true,
+			wantIsErr:        rim.ErrRIMNotFound,
+		},
+		{
+			name:              "plain_not_found_invalid_board_id",
+			report:            invalidBoardIDReport,
+			mode:              abi.GPU,
+			errByID:           map[string]error{customPlainID: fmt.Errorf("missing plain: %w", rim.ErrRIMNotFound)},
+			wantRequestedIDs:  []string{customPlainID},
+			wantErr:           true,
+			wantIsErr:         rim.ErrRIMNotFound,
+			wantErrSubstrings: []string{customPlainID, "board ID fallback failed", "invalid board ID length"},
+		},
+	}
+
+	origRimParse := rimParse
+	t.Cleanup(func() { rimParse = origRimParse })
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotParsedBytes []byte
+			rimParse = func(content []byte) (*rim.Data, error) {
+				gotParsedBytes = content
+				return &rim.Data{}, nil
+			}
+			var requestedIDs []string
+			client := &mock.MockRimClient{
+				FetchRIMFunc: func(_ context.Context, rimID string) ([]byte, error) {
+					requestedIDs = append(requestedIDs, rimID)
+					if err, ok := tc.errByID[rimID]; ok {
+						return nil, err
+					}
+					if content, ok := tc.contentByID[rimID]; ok {
+						return content, nil
+					}
+					return nil, fmt.Errorf("unexpected RIM ID %q: %w", rimID, rim.ErrRIMNotFound)
+				},
+			}
+			_, err := vbiosRIMData(t.Context(), tc.report, client, tc.mode)
+			if diff := cmp.Diff(tc.wantRequestedIDs, requestedIDs); diff != "" {
+				t.Errorf("FetchRIM requested IDs diff (-want +got):\n%s", diff)
+			}
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("vbiosRIMData() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantIsErr != nil && !errors.Is(err, tc.wantIsErr) {
+				t.Errorf("vbiosRIMData() error = %v, want errors.Is(_, %v) = true", err, tc.wantIsErr)
+			}
+			if tc.wantNotIsErr != nil && errors.Is(err, tc.wantNotIsErr) {
+				t.Errorf("vbiosRIMData() error = %v, want errors.Is(_, %v) = false", err, tc.wantNotIsErr)
+			}
+			for _, sub := range tc.wantErrSubstrings {
+				if err == nil || !strings.Contains(err.Error(), sub) {
+					t.Errorf("vbiosRIMData() error = %v, want substring %q", err, sub)
+				}
+			}
+			if !tc.wantErr {
+				if diff := cmp.Diff(tc.wantParsedBytes, gotParsedBytes); diff != "" {
+					t.Errorf("rimParse input bytes diff (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+// TestValidateReportMode tests per-report mode validation including BMSAI strictness on low opaque versions.
+func TestValidateReportMode(t *testing.T) {
+	singleBmsaiReport, err := abi.RawAttestationReportToProto(testdata.BmsaiSingleGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(), abi.GPU)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto(single BMSAI) failed: %v", err)
+	}
+	multiBmsaiReport, err := abi.RawAttestationReportToProto(testdata.BmsaiMultiGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0].GetAttestationReport(), abi.GPU)
+	if err != nil {
+		t.Fatalf("RawAttestationReportToProto(multi BMSAI) failed: %v", err)
+	}
+
+	const (
+		noFeatureFlag = 255
+		version0      = "\x00\x00"
+		version1      = "\x01\x00"
+	)
+
+	tests := []struct {
+		name             string
+		report           *pb.AttestationReport
+		expectedMode     string
+		wantErr          bool
+		wantErrSubstring string
+		wantLengthErr    bool
+	}{
+		{
+			name:             "nil_report_bmsai",
+			report:           nil,
+			expectedMode:     abi.BMSAIMode,
+			wantErr:          true,
+			wantErrSubstring: "cannot be nil",
+		},
+		{
+			name:             "nil_report_mpt",
+			report:           nil,
+			expectedMode:     abi.MPTMode,
+			wantErr:          true,
+			wantErrSubstring: "cannot be nil",
+		},
+		{
+			name:         "real_bmsai_single_gpu_matches",
+			report:       singleBmsaiReport,
+			expectedMode: abi.BMSAIMode,
+		},
+		{
+			name:         "real_bmsai_multi_gpu_matches",
+			report:       multiBmsaiReport,
+			expectedMode: abi.BMSAIMode,
+		},
+		{
+			name:             "bmsai_rejects_mpt_report",
+			report:           createAttestationReport(version1, 1),
+			expectedMode:     abi.BMSAIMode,
+			wantErr:          true,
+			wantErrSubstring: `is not in BMSAI mode (found "MPT")`,
+		},
+		{
+			name:             "bmsai_does_not_skip_version_0_legacy",
+			report:           createAttestationReport(version0, 0),
+			expectedMode:     abi.BMSAIMode,
+			wantErr:          true,
+			wantErrSubstring: `is not in BMSAI mode (found "SPT")`,
+		},
+		{
+			name:             "bmsai_does_not_skip_missing_version_legacy",
+			report:           createAttestationReport("", noFeatureFlag),
+			expectedMode:     abi.BMSAIMode,
+			wantErr:          true,
+			wantErrSubstring: `is not in BMSAI mode (found "Legacy")`,
+		},
+		{
+			name:             "bmsai_does_not_skip_nvdaod_version_0",
+			report:           createNvdaodAttestationReport(0, 0),
+			expectedMode:     abi.BMSAIMode,
+			wantErr:          true,
+			wantErrSubstring: `is not in BMSAI mode (found "SPT")`,
+		},
+		{
+			name:         "mpt_skips_version_0",
+			report:       createAttestationReport(version0, 0),
+			expectedMode: abi.MPTMode,
+		},
+		{
+			name:         "mpt_skips_missing_version",
+			report:       createAttestationReport("", 0),
+			expectedMode: abi.MPTMode,
+		},
+		{
+			name:         "mpt_version_1_matches",
+			report:       createAttestationReport(version1, 1),
+			expectedMode: abi.MPTMode,
+		},
+		{
+			name:             "mpt_version_1_mismatch",
+			report:           createAttestationReport(version1, 0),
+			expectedMode:     abi.MPTMode,
+			wantErr:          true,
+			wantErrSubstring: `is not in MPT mode (found "SPT")`,
+		},
+		{
+			name:          "version_too_long_errors",
+			report:        createAttestationReport("\x01\x00\x00\x00\x00\x00\x00\x00\x00", 5),
+			expectedMode:  abi.BMSAIMode,
+			wantErr:       true,
+			wantLengthErr: true,
+		},
+		{
+			name:         "unknown_feature_flag_errors",
+			report:       createAttestationReport(version1, 99),
+			expectedMode: abi.BMSAIMode,
+			wantErr:      true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateReportMode(tc.report, "gpu-0", tc.expectedMode)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateReportMode() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantLengthErr {
+				var lenErr *abi.IncorrectLengthError
+				if !errors.As(err, &lenErr) {
+					t.Errorf("ValidateReportMode() error = %v, want *abi.IncorrectLengthError", err)
+				}
+			}
+			if tc.wantErrSubstring != "" && !strings.Contains(err.Error(), tc.wantErrSubstring) {
+				t.Errorf("ValidateReportMode() error = %q, want substring %q", err.Error(), tc.wantErrSubstring)
 			}
 		})
 	}

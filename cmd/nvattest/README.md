@@ -56,7 +56,7 @@ Collects attestation evidence (quotes) from live NVIDIA GPUs or NVSwitches and o
 Verifies device attestation evidence. It supports both online verification (fetching artifacts dynamically) and offline verification (using cached RIM and OCSP files). It also supports validating live hardware directly or verifying a previously collected evidence file.
 
 **Topology Modes:**
-The `attest` command automatically detects the operating topology mode (SPT, MPT, or PPCIe) based on the `OpaqueDataFeatureFlag` embedded inside the attestation report.
+The `attest` command automatically detects the operating topology mode (SPT, MPT, PPCIe, or BMSAI) based on the `OpaqueDataFeatureFlag` embedded inside the attestation report.
 
 **Flags:**
 * `--device`: Type of device to attest (`gpu` or `nvswitch`). Default: `gpu`. *(Note: `nvswitch` standalone attestation is currently under development).*
@@ -66,6 +66,7 @@ The `attest` command automatically detects the operating topology mode (SPT, MPT
 * `--rims_ocsp_file`: Path to cached RIM OCSP responses (`rims_ocsp.textproto`). Required if `--rims_file` is provided.
 * `--device_ocsp_file`: Path to cached Device OCSP responses (`device_ocsp.textproto`). Required if `--rims_file` is provided.
 * `--device_l4_crl_file`: Path to cached L4 Certificate Revocation List (`device_l4_crl.textproto`). Optional for offline verification.
+* `--require_nvle`: Require NVLink Encryption (NVLE) to be enabled (supported only for non-empty BMSAI GPU quotes). Default: `false`.
 
 **Examples:**
 

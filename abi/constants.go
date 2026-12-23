@@ -114,10 +114,19 @@ const (
 	MaxOpaqueDataVersionSize = 8
 
 	// MaxOpaqueDataVersion is the maximum supported opaque data major version.
-	MaxOpaqueDataVersion = 2
+	MaxOpaqueDataVersion = 3
 
 	// MinSvnOpaqueValueType is the rmDataValueType for MIN_SVN opaque fields in NVDAOD format.
 	MinSvnOpaqueValueType = 0x87
+
+	// OpaqueFieldIDNVLEStatus is the raw opaque data type ID for the NVLink Encryption (NVLE) status field.
+	OpaqueFieldIDNVLEStatus = 38
+
+	// NVLEStatusEnabled is the opaque field value indicating that NVLink Encryption is enabled.
+	NVLEStatusEnabled = 0xAA
+
+	// NVLEStatusDisabled is the opaque field value indicating that NVLink Encryption is disabled.
+	NVLEStatusDisabled = 0x55
 
 	// OpaquePdiDataSizeFieldSize is the size (in bytes) of the opaque switch pdis data size field in the opaque data.
 	OpaquePdiDataSizeFieldSize = 8

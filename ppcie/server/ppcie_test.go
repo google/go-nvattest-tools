@@ -21,13 +21,17 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-nvattest-tools/abi"
 	nvattestpb "github.com/google/go-nvattest-tools/proto/nvattest"
+	"github.com/google/go-nvattest-tools/server/utility"
 	"github.com/google/go-nvattest-tools/server/validate"
 	"github.com/google/go-nvattest-tools/server/verify"
 	testhelpers "github.com/google/go-nvattest-tools/testing"
+	"github.com/google/go-nvattest-tools/testing/testdata"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
@@ -526,6 +530,140 @@ func TestVerifySystemQuotes(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantSwitchState, gotSwitchState, protocmp.Transform()); diff != "" {
 				t.Errorf("VerifySystemQuotes() Switch state mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestVerifySystemQuotes_RejectsBMSAI verifies that ppcie.VerifySystemQuotes rejects 1-GPU
+// BMSAI reports after signature verification without running validation, while leaving
+// non-BMSAI, unknown-flag, and malformed-flag reports unchanged.
+func TestVerifySystemQuotes_RejectsBMSAI(t *testing.T) {
+	dataset := testdata.BmsaiSingleGpuAttestationDataSet
+	bmsaiGPU := dataset.GpuAttestationQuote.GetGpuInfos()[0]
+	fixedTime := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("real_single_gpu_bmsai_rejected", func(t *testing.T) {
+		var validateCalls int
+		opts := Options{
+			VerificationOpts: verify.Options{
+				DisableOCSPCheck: true,
+				DisableRIMCheck:  true,
+				Now:              &verify.TimeSet{GPUCertChain: fixedTime},
+				GpuOpts: verify.GPUOpts{
+					GPUArch:            nvattestpb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+					MaxCertChainLength: 5,
+				},
+			},
+			GPUValidationOpts: validate.Options{
+				Nonce:           dataset.Nonce,
+				DisableRefCheck: true,
+				GpuArch:         nvattestpb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+				AttestationType: abi.GPU,
+			},
+			validateAttestationReportFn: func(context.Context, []uint8, validate.Options) error {
+				validateCalls++
+				return errors.New("unexpected validation call")
+			},
+		}
+
+		gpuState, _, err := VerifySystemQuotes(t.Context(), dataset.GpuAttestationQuote, nil, opts)
+		if !errors.Is(err, utility.ErrBMSAIModeUnsupported) {
+			t.Fatalf("VerifySystemQuotes(BMSAI) error = %v, want errors.Is(_, utility.ErrBMSAIModeUnsupported)", err)
+		}
+		if !strings.Contains(err.Error(), bmsaiGPU.GetUuid()) {
+			t.Errorf("VerifySystemQuotes(BMSAI) error = %q, want GPU UUID %q", err.Error(), bmsaiGPU.GetUuid())
+		}
+		if validateCalls != 0 {
+			t.Errorf("validateAttestationReportFn calls = %d, want 0 after BMSAI rejection", validateCalls)
+		}
+		if len(gpuState.GetGpuInfoStates()) != 1 {
+			t.Fatalf("len(GpuInfoStates) = %d, want 1", len(gpuState.GetGpuInfoStates()))
+		}
+		if !gpuState.GetGpuInfoStates()[0].GetSignatureVerified() {
+			t.Errorf("GPU 0 SignatureVerified = false, want true")
+		}
+		if gpuState.GetGpuInfoStates()[0].GetMeasurementsMatched() {
+			t.Errorf("GPU 0 MeasurementsMatched = true, want false")
+		}
+	})
+
+	t.Run("tampered_bmsai_fails_signature_before_mode_check", func(t *testing.T) {
+		tamperedQuote := proto.Clone(dataset.GpuAttestationQuote).(*nvattestpb.GpuAttestationQuote)
+		rawReport := tamperedQuote.GetGpuInfos()[0].GetAttestationReport()
+		rawReport[len(rawReport)-1] ^= 0xFF
+
+		var validateCalls int
+		opts := Options{
+			VerificationOpts: verify.Options{
+				DisableOCSPCheck: true,
+				DisableRIMCheck:  true,
+				Now:              &verify.TimeSet{GPUCertChain: fixedTime},
+				GpuOpts: verify.GPUOpts{
+					GPUArch:            nvattestpb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+					MaxCertChainLength: 5,
+				},
+			},
+			GPUValidationOpts: validate.Options{
+				Nonce:           dataset.Nonce,
+				DisableRefCheck: true,
+				GpuArch:         nvattestpb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+				AttestationType: abi.GPU,
+			},
+			validateAttestationReportFn: func(context.Context, []uint8, validate.Options) error {
+				validateCalls++
+				return errors.New("unexpected validation call")
+			},
+		}
+
+		gpuState, _, err := VerifySystemQuotes(t.Context(), tamperedQuote, nil, opts)
+		if !errors.Is(err, verify.ErrSignatureVerificationFailed) {
+			t.Fatalf("VerifySystemQuotes(tampered BMSAI) error = %v, want ErrSignatureVerificationFailed", err)
+		}
+		if errors.Is(err, utility.ErrBMSAIModeUnsupported) {
+			t.Errorf("VerifySystemQuotes(tampered BMSAI) error = %v, want signature error before mode rejection", err)
+		}
+		if validateCalls != 0 {
+			t.Errorf("validateAttestationReportFn calls = %d, want 0", validateCalls)
+		}
+		if len(gpuState.GetGpuInfoStates()) != 0 {
+			t.Errorf("len(GpuInfoStates) = %d, want 0 when signature verification fails", len(gpuState.GetGpuInfoStates()))
+		}
+	})
+
+	nonBmsaiCases := []struct {
+		name      string
+		rawReport []byte
+	}{
+		{
+			name:      "unknown_feature_flag_unchanged",
+			rawReport: testhelpers.BuildRawReportWithFeatureFlag([]byte{99}),
+		},
+		{
+			name:      "malformed_feature_flag_unchanged",
+			rawReport: testhelpers.BuildRawReportWithFeatureFlag([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9}),
+		},
+	}
+
+	for _, tc := range nonBmsaiCases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{
+				verifyGpuInfoFn: func(context.Context, *nvattestpb.GpuInfo, verify.Options) (*nvattestpb.GpuInfoState, error) {
+					return &nvattestpb.GpuInfoState{GpuUuid: "gpu-0", SignatureVerified: true}, nil
+				},
+				validateAttestationReportFn: func(context.Context, []byte, validate.Options) error {
+					return nil
+				},
+			}
+			gpuQuote := &nvattestpb.GpuAttestationQuote{
+				GpuInfos: []*nvattestpb.GpuInfo{{Uuid: "gpu-0", AttestationReport: tc.rawReport}},
+			}
+			gpuState, _, err := VerifySystemQuotes(t.Context(), gpuQuote, nil, opts)
+			if err != nil {
+				t.Fatalf("VerifySystemQuotes() unexpected error: %v", err)
+			}
+			if len(gpuState.GetGpuInfoStates()) != 1 || !gpuState.GetGpuInfoStates()[0].GetMeasurementsMatched() {
+				t.Errorf("VerifySystemQuotes() state = %+v, want 1 GPU with MeasurementsMatched=true", gpuState)
 			}
 		})
 	}

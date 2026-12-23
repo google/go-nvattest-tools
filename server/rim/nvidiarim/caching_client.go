@@ -32,11 +32,12 @@ func (c *CachingClient) ListRIMs(_ context.Context) ([]string, error) {
 	return rimIDs, nil
 }
 
-// FetchRIM fetches the RIM with the given ID.
+// FetchRIM fetches the RIM with the given ID, returning an error wrapping
+// rim.ErrRIMNotFound when the ID is not present in the cache.
 func (c *CachingClient) FetchRIM(_ context.Context, rimID string) ([]byte, error) {
 	rimData, ok := c.cache.GetRimsData()[rimID]
 	if !ok {
-		return nil, fmt.Errorf("RIM ID %s not found in cache", rimID)
+		return nil, fmt.Errorf("RIM ID %q not found in cache: %w", rimID, rim.ErrRIMNotFound)
 	}
 	decodedData, err := base64.StdEncoding.DecodeString(rimData)
 	if err != nil {
