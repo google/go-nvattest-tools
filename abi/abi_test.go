@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -1455,6 +1456,392 @@ func TestRawAttestationReportToProtoBmsaiSamples(t *testing.T) {
 			}
 			if mode != tc.wantMode {
 				t.Errorf("ParseFeatureFlag() = %q, want %q", mode, tc.wantMode)
+			}
+		})
+	}
+}
+
+// TestParseNVLEStatus tests NVLink Encryption status parsing across valid, invalid, and absent inputs.
+func TestParseNVLEStatus(t *testing.T) {
+	testcases := []struct {
+		name             string
+		fields           []*pb.OpaqueFieldData
+		wantEnabled      bool
+		wantPresent      bool
+		wantErr          bool
+		wantErrSubstring string
+	}{
+		{
+			name:        "nil_fields",
+			fields:      nil,
+			wantEnabled: false,
+			wantPresent: false,
+		},
+		{
+			name: "absent_other_fields_only",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 37,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0xAA}},
+				},
+			},
+			wantEnabled: false,
+			wantPresent: false,
+		},
+		{
+			name: "enabled_1_byte",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0xAA}},
+				},
+			},
+			wantEnabled: true,
+			wantPresent: true,
+		},
+		{
+			name: "enabled_4_bytes_little_endian",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0xAA, 0x00, 0x00, 0x00}},
+				},
+			},
+			wantEnabled: true,
+			wantPresent: true,
+		},
+		{
+			name: "enabled_8_bytes_little_endian",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+				},
+			},
+			wantEnabled: true,
+			wantPresent: true,
+		},
+		{
+			name: "disabled_1_byte",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0x55}},
+				},
+			},
+			wantEnabled: false,
+			wantPresent: true,
+		},
+		{
+			name: "disabled_4_bytes_little_endian",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0x55, 0x00, 0x00, 0x00}},
+				},
+			},
+			wantEnabled: false,
+			wantPresent: true,
+		},
+		{
+			name: "empty_value_error",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{}},
+				},
+			},
+			wantEnabled:      false,
+			wantPresent:      true,
+			wantErr:          true,
+			wantErrSubstring: "length",
+		},
+		{
+			name: "too_long_9_bytes_error",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0xAA, 0, 0, 0, 0, 0, 0, 0, 0}},
+				},
+			},
+			wantEnabled:      false,
+			wantPresent:      true,
+			wantErr:          true,
+			wantErrSubstring: "length",
+		},
+		{
+			name: "unknown_value_zero_error",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0x00}},
+				},
+			},
+			wantEnabled:      false,
+			wantPresent:      true,
+			wantErr:          true,
+			wantErrSubstring: "value",
+		},
+		{
+			name: "unknown_value_nonzero_high_byte_error",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0xAA, 0x01}},
+				},
+			},
+			wantEnabled:      false,
+			wantPresent:      true,
+			wantErr:          true,
+			wantErrSubstring: "value",
+		},
+		{
+			name: "unknown_value_msb_byte_error",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}},
+				},
+			},
+			wantEnabled:      false,
+			wantPresent:      true,
+			wantErr:          true,
+			wantErrSubstring: "value",
+		},
+		{
+			name: "unknown_value_big_endian_enabled_error",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0x00, 0xAA}},
+				},
+			},
+			wantEnabled:      false,
+			wantPresent:      true,
+			wantErr:          true,
+			wantErrSubstring: "value",
+		},
+		{
+			name: "unknown_value_subset_bits_high_byte_error",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType:    pb.OpaqueDataType_OPAQUE_FIELD_ID_UNSPECIFIED,
+					RawDataType: 38,
+					Data:        &pb.OpaqueFieldData_Value{Value: []byte{0xAA, 0x02}},
+				},
+			},
+			wantEnabled:      false,
+			wantPresent:      true,
+			wantErr:          true,
+			wantErrSubstring: "value",
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			enabled, present, err := ParseNVLEStatus(tc.fields)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("ParseNVLEStatus() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if err != nil && tc.wantErrSubstring != "" && !strings.Contains(err.Error(), tc.wantErrSubstring) {
+				t.Errorf("ParseNVLEStatus() error = %q, want substring %q", err.Error(), tc.wantErrSubstring)
+			}
+			if enabled != tc.wantEnabled || present != tc.wantPresent {
+				t.Errorf("ParseNVLEStatus() = (enabled=%t, present=%t), want (enabled=%t, present=%t)", enabled, present, tc.wantEnabled, tc.wantPresent)
+			}
+		})
+	}
+}
+
+// TestParseBoardID tests board ID extraction and formatting across valid, invalid, and absent inputs.
+func TestParseBoardID(t *testing.T) {
+	testcases := []struct {
+		name        string
+		fields      []*pb.OpaqueFieldData
+		wantBoardID string
+		wantPresent bool
+		wantErr     bool
+		wantErrSub  string
+	}{
+		{
+			name:        "nil_fields",
+			fields:      nil,
+			wantBoardID: "",
+			wantPresent: false,
+		},
+		{
+			name: "absent_other_fields_only",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_PROJECT,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte("G525")},
+				},
+			},
+			wantBoardID: "",
+			wantPresent: false,
+		},
+		{
+			name: "empty_value_treated_as_absent",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte{}},
+				},
+			},
+			wantBoardID: "",
+			wantPresent: false,
+		},
+		{
+			name: "two_bytes_zero",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x00, 0x00}},
+				},
+			},
+			wantBoardID: "0000",
+			wantPresent: true,
+		},
+		{
+			name: "two_bytes",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x5C, 0x06}},
+				},
+			},
+			wantBoardID: "065C",
+			wantPresent: true,
+		},
+		{
+			name: "four_bytes",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x6D, 0x07, 0x00, 0x00}},
+				},
+			},
+			wantBoardID: "076D",
+			wantPresent: true,
+		},
+		{
+			name: "four_bytes_masks_low_16_bits",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x6C, 0x07, 0xFF, 0xAA}},
+				},
+			},
+			wantBoardID: "076C",
+			wantPresent: true,
+		},
+		{
+			name: "eight_bytes_zero_padded_hex",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+				},
+			},
+			wantBoardID: "000A",
+			wantPresent: true,
+		},
+		{
+			name: "one_byte_too_short_error",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x5C}},
+				},
+			},
+			wantBoardID: "",
+			wantPresent: true,
+			wantErr:     true,
+			wantErrSub:  "invalid board ID length: got 1 bytes, want 2..8",
+		},
+		{
+			name: "nine_bytes_too_long_error",
+			fields: []*pb.OpaqueFieldData{
+				{
+					DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_BOARD_ID,
+					Data:     &pb.OpaqueFieldData_Value{Value: []byte{0x5C, 0x06, 0, 0, 0, 0, 0, 0, 0}},
+				},
+			},
+			wantBoardID: "",
+			wantPresent: true,
+			wantErr:     true,
+			wantErrSub:  "invalid board ID length: got 9 bytes, want 2..8",
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			boardID, present, err := ParseBoardID(tc.fields)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("ParseBoardID() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantErrSub != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErrSub)) {
+				t.Errorf("ParseBoardID() error = %v, want substring %q", err, tc.wantErrSub)
+			}
+			if boardID != tc.wantBoardID || present != tc.wantPresent {
+				t.Errorf("ParseBoardID() = (boardID=%q, present=%t), want (boardID=%q, present=%t)", boardID, present, tc.wantBoardID, tc.wantPresent)
+			}
+		})
+	}
+}
+
+// TestParseNVLEStatusAndBoardIDRealBmsaiSamples verifies NVLE status and board IDs on all five real BMSAI samples.
+func TestParseNVLEStatusAndBoardIDRealBmsaiSamples(t *testing.T) {
+	singleGPUs := testdata.BmsaiSingleGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()
+	multiGPUs := testdata.BmsaiMultiGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()
+
+	testcases := []struct {
+		name        string
+		rawReport   []byte
+		wantBoardID string
+		wantNVLE    bool
+	}{
+		{name: "single_gpu", rawReport: singleGPUs[0].GetAttestationReport(), wantBoardID: "065C", wantNVLE: true},
+		{name: "multi_gpu_0", rawReport: multiGPUs[0].GetAttestationReport(), wantBoardID: "076D", wantNVLE: true},
+		{name: "multi_gpu_1", rawReport: multiGPUs[1].GetAttestationReport(), wantBoardID: "076C", wantNVLE: true},
+		{name: "multi_gpu_2", rawReport: multiGPUs[2].GetAttestationReport(), wantBoardID: "076D", wantNVLE: true},
+		{name: "multi_gpu_3", rawReport: multiGPUs[3].GetAttestationReport(), wantBoardID: "076C", wantNVLE: true},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := RawAttestationReportToProto(tc.rawReport, GPU)
+			if err != nil {
+				t.Fatalf("RawAttestationReportToProto() unexpected error: %v", err)
+			}
+			fields := report.GetSpdmMeasurementResponse().GetOpaqueData().GetOpaqueFieldData()
+
+			enabled, present, err := ParseNVLEStatus(fields)
+			if err != nil {
+				t.Fatalf("ParseNVLEStatus() unexpected error: %v", err)
+			}
+			if !present || enabled != tc.wantNVLE {
+				t.Errorf("ParseNVLEStatus() = (enabled=%t, present=%t), want (enabled=%t, present=true)", enabled, present, tc.wantNVLE)
+			}
+
+			boardID, boardPresent, err := ParseBoardID(fields)
+			if err != nil {
+				t.Fatalf("ParseBoardID() unexpected error: %v", err)
+			}
+			if !boardPresent || boardID != tc.wantBoardID {
+				t.Errorf("ParseBoardID() = (boardID=%q, present=%t), want (boardID=%q, present=true)", boardID, boardPresent, tc.wantBoardID)
 			}
 		})
 	}
