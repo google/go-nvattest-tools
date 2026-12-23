@@ -869,7 +869,7 @@ func TestParseFeatureFlag(t *testing.T) {
 			want: PPCIEMode,
 		},
 		{
-			name: "unknown_mode",
+			name: "thv_mode",
 			attestationReport: &pb.AttestationReport{
 				SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
 					OpaqueData: &pb.OpaqueData{
@@ -877,6 +877,54 @@ func TestParseFeatureFlag(t *testing.T) {
 							{
 								DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
 								Data:     &pb.OpaqueFieldData_Value{Value: []byte{3}},
+							},
+						},
+					},
+				},
+			},
+			want: "THV",
+		},
+		{
+			name: "tdisp_spt_mode",
+			attestationReport: &pb.AttestationReport{
+				SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
+					OpaqueData: &pb.OpaqueData{
+						OpaqueFieldData: []*pb.OpaqueFieldData{
+							{
+								DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+								Data:     &pb.OpaqueFieldData_Value{Value: []byte{4}},
+							},
+						},
+					},
+				},
+			},
+			want: "TDISP_SPT",
+		},
+		{
+			name: "bmsai_mode",
+			attestationReport: &pb.AttestationReport{
+				SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
+					OpaqueData: &pb.OpaqueData{
+						OpaqueFieldData: []*pb.OpaqueFieldData{
+							{
+								DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+								Data:     &pb.OpaqueFieldData_Value{Value: []byte{5}},
+							},
+						},
+					},
+				},
+			},
+			want: "BMSAI",
+		},
+		{
+			name: "unknown_mode",
+			attestationReport: &pb.AttestationReport{
+				SpdmMeasurementResponse: &pb.SpdmMeasurementResponse{
+					OpaqueData: &pb.OpaqueData{
+						OpaqueFieldData: []*pb.OpaqueFieldData{
+							{
+								DataType: pb.OpaqueDataType_OPAQUE_FIELD_ID_FEATURE_FLAG,
+								Data:     &pb.OpaqueFieldData_Value{Value: []byte{6}},
 							},
 						},
 					},
@@ -1015,10 +1063,21 @@ func TestParseOpaqueDataNvdaodHeaderAndVersioning(t *testing.T) {
 		}
 	})
 
-	t.Run("nvdaod_unsupported_major_version", func(t *testing.T) {
+	t.Run("nvdaod_major_version_3", func(t *testing.T) {
 		blob := makeNVDAODContainerHeader(0, 3, 0)
+		opaqueData, err := parser.ParseOpaqueData(blob, len(blob))
+		if err != nil {
+			t.Fatalf("ParseOpaqueData() unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(&pb.OpaqueDataFormatVersion{Major: 3, Minor: 0}, opaqueData.GetFormatVersion(), protocmp.Transform()); diff != "" {
+			t.Errorf("FormatVersion diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("nvdaod_unsupported_major_version", func(t *testing.T) {
+		blob := makeNVDAODContainerHeader(0, 4, 0)
 		_, err := parser.ParseOpaqueData(blob, len(blob))
-		wantErr := &UnsupportedOpaqueDataVersionError{Version: 3, Max: MaxOpaqueDataVersion}
+		wantErr := &UnsupportedOpaqueDataVersionError{Version: 4, Max: MaxOpaqueDataVersion}
 		if diff := cmp.Diff(wantErr, err); diff != "" {
 			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
 		}
@@ -1099,10 +1158,21 @@ func TestParseOpaqueDataNvdaodHeaderAndVersioning(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy_unsupported_version", func(t *testing.T) {
+	t.Run("legacy_version_3", func(t *testing.T) {
 		blob := makeLegacyTLV(34, []byte{0x03, 0x00})
+		opaqueData, err := parser.ParseOpaqueData(blob, len(blob))
+		if err != nil {
+			t.Fatalf("ParseOpaqueData() unexpected error: %v", err)
+		}
+		if opaqueData.GetFormatVersion() != nil {
+			t.Errorf("FormatVersion = %+v, want nil for the legacy format", opaqueData.GetFormatVersion())
+		}
+	})
+
+	t.Run("legacy_unsupported_version", func(t *testing.T) {
+		blob := makeLegacyTLV(34, []byte{0x04, 0x00})
 		_, err := parser.ParseOpaqueData(blob, len(blob))
-		wantErr := &UnsupportedOpaqueDataVersionError{Version: 3, Max: MaxOpaqueDataVersion}
+		wantErr := &UnsupportedOpaqueDataVersionError{Version: 4, Max: MaxOpaqueDataVersion}
 		if diff := cmp.Diff(wantErr, err); diff != "" {
 			t.Errorf("ParseOpaqueData() error diff (-want +got): %s", diff)
 		}
@@ -1309,5 +1379,83 @@ func TestRawAttestationReportToProtoNvdaodTranscript(t *testing.T) {
 	mode, err := ParseFeatureFlag(report)
 	if err != nil || mode != SPTMode {
 		t.Errorf("ParseFeatureFlag() = %q, %v; want %q, nil", mode, err, SPTMode)
+	}
+}
+
+// TestRawAttestationReportToProtoBmsaiSamples verifies that all five real Blackwell BMSAI
+// sample reports parse cleanly and report opaque data version 3 and BMSAI mode.
+func TestRawAttestationReportToProtoBmsaiSamples(t *testing.T) {
+	singleGPUs := testdata.BmsaiSingleGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()
+	multiGPUs := testdata.BmsaiMultiGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos()
+
+	testcases := []struct {
+		name              string
+		rawReport         []byte
+		wantFormatVersion *pb.OpaqueDataFormatVersion
+		wantVersion       uint64
+		wantMode          string
+	}{
+		{
+			name:              "single_gpu_legacy_tlv",
+			rawReport:         singleGPUs[0].GetAttestationReport(),
+			wantFormatVersion: nil,
+			wantVersion:       3,
+			wantMode:          BMSAIMode,
+		},
+		{
+			name:              "multi_gpu_0_nvdaod",
+			rawReport:         multiGPUs[0].GetAttestationReport(),
+			wantFormatVersion: &pb.OpaqueDataFormatVersion{Major: 3, Minor: 0},
+			wantVersion:       3,
+			wantMode:          BMSAIMode,
+		},
+		{
+			name:              "multi_gpu_1_nvdaod",
+			rawReport:         multiGPUs[1].GetAttestationReport(),
+			wantFormatVersion: &pb.OpaqueDataFormatVersion{Major: 3, Minor: 0},
+			wantVersion:       3,
+			wantMode:          BMSAIMode,
+		},
+		{
+			name:              "multi_gpu_2_nvdaod",
+			rawReport:         multiGPUs[2].GetAttestationReport(),
+			wantFormatVersion: &pb.OpaqueDataFormatVersion{Major: 3, Minor: 0},
+			wantVersion:       3,
+			wantMode:          BMSAIMode,
+		},
+		{
+			name:              "multi_gpu_3_nvdaod",
+			rawReport:         multiGPUs[3].GetAttestationReport(),
+			wantFormatVersion: &pb.OpaqueDataFormatVersion{Major: 3, Minor: 0},
+			wantVersion:       3,
+			wantMode:          BMSAIMode,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := RawAttestationReportToProto(tc.rawReport, GPU)
+			if err != nil {
+				t.Fatalf("RawAttestationReportToProto() unexpected error: %v", err)
+			}
+			opaqueData := report.GetSpdmMeasurementResponse().GetOpaqueData()
+			if diff := cmp.Diff(tc.wantFormatVersion, opaqueData.GetFormatVersion(), protocmp.Transform()); diff != "" {
+				t.Errorf("FormatVersion diff (-want +got):\n%s", diff)
+			}
+			version, err := OpaqueDataVersion(opaqueData)
+			if err != nil {
+				t.Fatalf("OpaqueDataVersion() unexpected error: %v", err)
+			}
+			if version != tc.wantVersion {
+				t.Errorf("OpaqueDataVersion() = %d, want %d", version, tc.wantVersion)
+			}
+			mode, err := ParseFeatureFlag(report)
+			if err != nil {
+				t.Fatalf("ParseFeatureFlag() unexpected error: %v", err)
+			}
+			if mode != tc.wantMode {
+				t.Errorf("ParseFeatureFlag() = %q, want %q", mode, tc.wantMode)
+			}
+		})
 	}
 }

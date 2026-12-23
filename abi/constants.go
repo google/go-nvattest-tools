@@ -114,7 +114,7 @@ const (
 	MaxOpaqueDataVersionSize = 8
 
 	// MaxOpaqueDataVersion is the maximum supported opaque data major version.
-	MaxOpaqueDataVersion = 2
+	MaxOpaqueDataVersion = 3
 
 	// MinSvnOpaqueValueType is the rmDataValueType for MIN_SVN opaque fields in NVDAOD format.
 	MinSvnOpaqueValueType = 0x87
