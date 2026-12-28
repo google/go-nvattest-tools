@@ -308,14 +308,23 @@ func (l *library) SwitchAttestationReport(session *Session, nonce [NonceLength]u
 	if ret != Success {
 		return nil, ErrorSetInputFailed
 	}
+
+	l.lastAttestationReport = nil
+	l.lastRC = Success
+	defer func() { l.lastAttestationReport = nil }()
+
 	path := fmt.Sprintf("/%s%s", uuid, attestationReportPath)
 	ret = l.nscqBindings.sessionPathObserveAttestationReport(session, path, l)
 	if ret != Success {
 		return nil, ret
 	}
-	report := make([]uint8, len(l.lastAttestationReport))
-	copy(report, l.lastAttestationReport)
-	return report, ret
+	if l.lastRC != Success {
+		return nil, l.lastRC
+	}
+	if len(l.lastAttestationReport) == 0 {
+		return nil, ErrorUnexpectedValue
+	}
+	return l.lastAttestationReport, Success
 }
 
 func (l *library) SwitchAttestationCertificateChain(session *Session, uuid string) ([]uint8, Return) {
@@ -325,14 +334,23 @@ func (l *library) SwitchAttestationCertificateChain(session *Session, uuid strin
 	if !l.isInitialized {
 		return nil, ErrorLibraryNotInitialized
 	}
+
+	l.lastAttestationCertChain = nil
+	l.lastRC = Success
+	defer func() { l.lastAttestationCertChain = nil }()
+
 	path := fmt.Sprintf("/%s%s", uuid, attestationCertificateChainPath)
 	ret := l.nscqBindings.sessionPathObserveAttestationCertificateChain(session, path, l)
 	if ret != Success {
 		return nil, ret
 	}
-	certChain := make([]uint8, len(l.lastAttestationCertChain))
-	copy(certChain, l.lastAttestationCertChain)
-	return certChain, ret
+	if l.lastRC != Success {
+		return nil, l.lastRC
+	}
+	if len(l.lastAttestationCertChain) == 0 {
+		return nil, ErrorUnexpectedValue
+	}
+	return l.lastAttestationCertChain, Success
 }
 
 func (l *library) handlePcieModeCallback(status int8, rc Return) {

@@ -119,32 +119,68 @@ func nscqDeviceArchitectureCallback(arch C.nscq_arch_t, rc C.nscq_rc_t, userData
 	}
 }
 
+const (
+	maxAttestationReportSize    uint32 = C.NSCQ_ATTESTATION_REPORT_SIZE
+	maxAttestationCertChainSize uint32 = C.NSCQ_CERTIFICATE_CERT_CHAIN_MAX_SIZE
+)
+
+func copyCBytes(ptr unsafe.Pointer, size, maxSize uint32) ([]uint8, Return) {
+	if size > maxSize {
+		return nil, ErrorOverflow
+	}
+	if size == 0 {
+		return []uint8{}, Success
+	}
+	if ptr == nil {
+		return nil, ErrorNilReference
+	}
+	return C.GoBytes(ptr, C.int(size)), Success
+}
+
 //export nscqDeviceAttestationReportCallback
 func nscqDeviceAttestationReportCallback(reportData *C.nscq_attestation_report_t, rc C.nscq_rc_t, userData unsafe.Pointer) {
-	if reportData == nil {
+	dispatchAttestationReportCallback(reportData, rc, uintptr(userData))
+}
+
+func dispatchAttestationReportCallback(reportData *C.nscq_attestation_report_t, rc C.nscq_rc_t, handle uintptr) {
+	l := lookupHandle(handle)
+	if l == nil {
 		return
 	}
-	l := lookupHandle(uintptr(userData))
-	if l != nil {
-		reportSize := uint32(reportData.report_size)
-		// Convert C array to Go slice
-		report := unsafe.Slice((*uint8)(unsafe.Pointer(&reportData.report[0])), reportSize)
-		l.handleAttestationReportCallback(report, Return(rc))
+	ret := Return(rc)
+	if ret != Success {
+		l.handleAttestationReportCallback(nil, ret)
+		return
 	}
+	if reportData == nil {
+		l.handleAttestationReportCallback(nil, ErrorNilReference)
+		return
+	}
+	report, copyRet := copyCBytes(unsafe.Pointer(&reportData.report[0]), uint32(reportData.report_size), maxAttestationReportSize)
+	l.handleAttestationReportCallback(report, copyRet)
 }
 
 //export nscqDeviceAttestationCertificateChainCallback
 func nscqDeviceAttestationCertificateChainCallback(certificateData *C.nscq_attestation_certificate_t, rc C.nscq_rc_t, userData unsafe.Pointer) {
-	if certificateData == nil {
+	dispatchAttestationCertificateChainCallback(certificateData, rc, uintptr(userData))
+}
+
+func dispatchAttestationCertificateChainCallback(certificateData *C.nscq_attestation_certificate_t, rc C.nscq_rc_t, handle uintptr) {
+	l := lookupHandle(handle)
+	if l == nil {
 		return
 	}
-	l := lookupHandle(uintptr(userData))
-	if l != nil {
-		certChainSize := uint32(certificateData.cert_chain_size)
-		// Convert C array to Go slice
-		certChain := unsafe.Slice((*uint8)(unsafe.Pointer(&certificateData.cert_chain[0])), certChainSize)
-		l.handleAttestationCertificateChainCallback(certChain, Return(rc))
+	ret := Return(rc)
+	if ret != Success {
+		l.handleAttestationCertificateChainCallback(nil, ret)
+		return
 	}
+	if certificateData == nil {
+		l.handleAttestationCertificateChainCallback(nil, ErrorNilReference)
+		return
+	}
+	certChain, copyRet := copyCBytes(unsafe.Pointer(&certificateData.cert_chain[0]), uint32(certificateData.cert_chain_size), maxAttestationCertChainSize)
+	l.handleAttestationCertificateChainCallback(certChain, copyRet)
 }
 
 // sessionCreate creates a new session. This function is a binding mapped to the C-function declared in nscq2/nscq.h:358
@@ -220,14 +256,14 @@ func sessionPathObserveAttestationCertificateChainImpl(session *Session, path st
 }
 
 func lookupHandle(h uintptr) *library {
-	// 1. Convert the uintptr back to a cgo.Handle
+	if h == 0 {
+		return nil
+	}
+	// Convert the uintptr back to a cgo.Handle.
+	// Note: deleted handles will still panic in cgo.Handle.Value().
 	handle := cgo.Handle(h)
-
-	// 2. Get the Go object back from the handle (type assertion is usually needed)
-	// We assume the object is always *library.
 	l, ok := handle.Value().(*library)
 	if !ok {
-		// Handle error: invalid handle or wrong type
 		return nil
 	}
 	return l
