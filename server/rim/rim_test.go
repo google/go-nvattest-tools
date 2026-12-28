@@ -213,6 +213,156 @@ func TestFetchRIMFailure(t *testing.T) {
 	}
 }
 
+// countingReadCloser wraps an io.Reader to track bytes read and whether Close was called.
+type countingReadCloser struct {
+	reader    io.Reader
+	bytesRead int
+	closed    bool
+}
+
+// Read delegates to the underlying reader and counts the bytes read.
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.reader.Read(p)
+	c.bytesRead += n
+	return n, err
+}
+
+// Close records that the body was closed.
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+// TestFetchRIMHTTPStatus verifies HTTP status handling, error context, and bounded response-body
+// draining in DefaultNvidiaClient.FetchRIM.
+func TestFetchRIMHTTPStatus(t *testing.T) {
+	const testRIMID = "test-rim-file-id"
+	validBody, err := json.Marshal(rimResponse{RIM: base64.StdEncoding.EncodeToString([]byte("rim content"))})
+	if err != nil {
+		t.Fatalf("json.Marshal() failed: %v", err)
+	}
+
+	tests := []struct {
+		name          string
+		statusCode    int
+		errorBodySize int
+		wantErr       bool
+		wantIsErr     error
+		wantNotErr    error
+		wantErrSub    string
+		wantBytesRead int
+		wantContent   []byte
+	}{
+		{
+			name:          "status_200_ok",
+			statusCode:    http.StatusOK,
+			wantBytesRead: len(validBody),
+			wantContent:   []byte("rim content"),
+		},
+		{
+			name:          "status_302_found_small_body",
+			statusCode:    http.StatusFound,
+			errorBodySize: 64,
+			wantErr:       true,
+			wantNotErr:    ErrRIMNotFound,
+			wantErrSub:    "unexpected HTTP status 302",
+			wantBytesRead: 64,
+		},
+		{
+			name:          "status_404_not_found_small_body",
+			statusCode:    http.StatusNotFound,
+			errorBodySize: 64,
+			wantErr:       true,
+			wantIsErr:     ErrRIMNotFound,
+			wantBytesRead: 64,
+		},
+		{
+			name:          "status_404_not_found_large_body_bounded_drain",
+			statusCode:    http.StatusNotFound,
+			errorBodySize: 8192,
+			wantErr:       true,
+			wantIsErr:     ErrRIMNotFound,
+			wantBytesRead: 4096,
+		},
+		{
+			name:          "status_500_internal_server_error_small_body",
+			statusCode:    http.StatusInternalServerError,
+			errorBodySize: 64,
+			wantErr:       true,
+			wantNotErr:    ErrRIMNotFound,
+			wantErrSub:    "unexpected HTTP status 500",
+			wantBytesRead: 64,
+		},
+		{
+			name:          "status_500_internal_server_error_large_body_bounded_drain",
+			statusCode:    http.StatusInternalServerError,
+			errorBodySize: 8192,
+			wantErr:       true,
+			wantNotErr:    ErrRIMNotFound,
+			wantErrSub:    "unexpected HTTP status 500",
+			wantBytesRead: 4096,
+		},
+		{
+			name:          "status_403_forbidden",
+			statusCode:    http.StatusForbidden,
+			errorBodySize: 32,
+			wantErr:       true,
+			wantNotErr:    ErrRIMNotFound,
+			wantErrSub:    "unexpected HTTP status 403",
+			wantBytesRead: 32,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawBody := validBody
+			if tc.statusCode != http.StatusOK {
+				rawBody = bytes.Repeat([]byte("x"), tc.errorBodySize)
+			}
+			body := &countingReadCloser{reader: bytes.NewReader(rawBody)}
+			mockHTTPClient := &http.Client{
+				Transport: &mockRoundTripper{
+					RoundTripFunc: func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: tc.statusCode,
+							Body:       body,
+						}, nil
+					},
+				},
+			}
+			client := &DefaultNvidiaClient{httpClient: mockHTTPClient}
+
+			got, err := client.FetchRIM(t.Context(), testRIMID)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("FetchRIM() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if !body.closed {
+				t.Errorf("response body closed = false, want true")
+			}
+			if body.bytesRead != tc.wantBytesRead {
+				t.Errorf("response body bytes read = %d, want %d", body.bytesRead, tc.wantBytesRead)
+			}
+			if tc.wantErr && !strings.Contains(err.Error(), testRIMID) {
+				t.Errorf("FetchRIM() error = %q, want RIM ID %q", err.Error(), testRIMID)
+			}
+			if tc.wantErrSub != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErrSub)) {
+				t.Errorf("FetchRIM() error = %v, want substring %q", err, tc.wantErrSub)
+			}
+			if tc.wantIsErr != nil && !errors.Is(err, tc.wantIsErr) {
+				t.Errorf("FetchRIM() error = %v, want errors.Is(_, %v) = true", err, tc.wantIsErr)
+			}
+			if tc.wantNotErr != nil && errors.Is(err, tc.wantNotErr) {
+				t.Errorf("FetchRIM() error = %v, want errors.Is(_, %v) = false", err, tc.wantNotErr)
+			}
+			if !tc.wantErr {
+				if diff := cmp.Diff(tc.wantContent, got); diff != "" {
+					t.Errorf("FetchRIM() content diff (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
 // --- Mock HTTP RoundTripper Factories ---
 
 // newSuccessRoundTripper creates a roundTripFn for successful API calls.
@@ -893,11 +1043,113 @@ func TestListRIMs(t *testing.T) {
 			client := &DefaultNvidiaClient{httpClient: mockHTTPClient, serviceKey: tc.serviceKey}
 
 			rimIDs, err := client.ListRIMs(ctx)
+			if (err != nil) != (tc.wantErr != "") {
+				t.Fatalf("ListRIMs() error = %v, wantErr substring %q", err, tc.wantErr)
+			}
 			if err == nil && !cmp.Equal(rimIDs, tc.wantRIMIDs) {
 				t.Errorf("ListRIMs() returned RIM IDs:\n  got: %s\n want: %s", rimIDs, tc.wantRIMIDs)
 			}
 			if err != nil && !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("ListRIMs() returned error '%v', want error to contain '%v'", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestListRIMsHTTPStatus verifies HTTP status handling and bounded response-body draining in
+// DefaultNvidiaClient.ListRIMs using data-only table rows.
+func TestListRIMsHTTPStatus(t *testing.T) {
+	wantIDs := []string{"rim-id-1", "rim-id-2"}
+	validBody, err := json.Marshal(rimIDsResponse{IDs: wantIDs})
+	if err != nil {
+		t.Fatalf("json.Marshal() failed: %v", err)
+	}
+
+	tests := []struct {
+		name          string
+		statusCode    int
+		errorBodySize int
+		wantErr       bool
+		wantErrSub    string
+		wantBytesRead int
+		wantRIMIDs    []string
+	}{
+		{
+			name:          "status_200_ok",
+			statusCode:    http.StatusOK,
+			wantBytesRead: len(validBody),
+			wantRIMIDs:    wantIDs,
+		},
+		{
+			name:          "status_302_found_small_body",
+			statusCode:    http.StatusFound,
+			errorBodySize: 64,
+			wantErr:       true,
+			wantErrSub:    "unexpected HTTP status 302",
+			wantBytesRead: 64,
+		},
+		{
+			name:          "status_404_not_found_small_body",
+			statusCode:    http.StatusNotFound,
+			errorBodySize: 64,
+			wantErr:       true,
+			wantErrSub:    "unexpected HTTP status 404",
+			wantBytesRead: 64,
+		},
+		{
+			name:          "status_500_internal_server_error_small_body",
+			statusCode:    http.StatusInternalServerError,
+			errorBodySize: 64,
+			wantErr:       true,
+			wantErrSub:    "unexpected HTTP status 500",
+			wantBytesRead: 64,
+		},
+		{
+			name:          "status_500_internal_server_error_large_body_bounded_drain",
+			statusCode:    http.StatusInternalServerError,
+			errorBodySize: 8192,
+			wantErr:       true,
+			wantErrSub:    "unexpected HTTP status 500",
+			wantBytesRead: 4096,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawBody := validBody
+			if tc.statusCode != http.StatusOK {
+				rawBody = bytes.Repeat([]byte("x"), tc.errorBodySize)
+			}
+			body := &countingReadCloser{reader: bytes.NewReader(rawBody)}
+			mockHTTPClient := &http.Client{
+				Transport: &mockRoundTripper{
+					RoundTripFunc: func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: tc.statusCode,
+							Body:       body,
+						}, nil
+					},
+				},
+			}
+			client := &DefaultNvidiaClient{httpClient: mockHTTPClient}
+
+			got, err := client.ListRIMs(t.Context())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ListRIMs() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if !body.closed {
+				t.Errorf("response body closed = false, want true")
+			}
+			if body.bytesRead != tc.wantBytesRead {
+				t.Errorf("response body bytes read = %d, want %d", body.bytesRead, tc.wantBytesRead)
+			}
+			if tc.wantErrSub != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErrSub)) {
+				t.Errorf("ListRIMs() error = %v, want substring %q", err, tc.wantErrSub)
+			}
+			if !tc.wantErr {
+				if diff := cmp.Diff(tc.wantRIMIDs, got); diff != "" {
+					t.Errorf("ListRIMs() RIM IDs diff (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}

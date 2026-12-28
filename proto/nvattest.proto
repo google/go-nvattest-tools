@@ -405,6 +405,12 @@ message GpuInfoState {
 
   // The verified attestation certificate chain for the GPU device.
   bytes attestation_certificate_chain = 10;
+
+  // True if NVLink Encryption (NVLE) is enabled in the GPU attestation report.
+  optional bool nvle_enabled = 11;
+
+  // Attestation mode parsed from the GPU attestation report (e.g., "BMSAI").
+  string mode = 12;
 }
 
 // SwitchInfoState details the outcome of all Switch verification checks for a

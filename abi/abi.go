@@ -38,12 +38,21 @@ const (
 	MPTMode = "MPT"
 	// PPCIEMode is the mode for PPCIE attestation.
 	PPCIEMode = "PPCIE"
+	// THVMode is the mode for THV attestation.
+	THVMode = "THV"
+	// TDISPSPTMode is the mode for TDISP_SPT attestation.
+	TDISPSPTMode = "TDISP_SPT"
+	// BMSAIMode is the mode for BMSAI attestation.
+	BMSAIMode = "BMSAI"
 )
 
 var featureFlagMap = map[uint64]string{
 	0: SPTMode,
 	1: MPTMode,
 	2: PPCIEMode,
+	3: THVMode,
+	4: TDISPSPTMode,
+	5: BMSAIMode,
 }
 
 // AttestationType represents the type of attestation.

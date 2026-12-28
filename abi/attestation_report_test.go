@@ -43,6 +43,12 @@ func FuzzRawAttestationReportToProto(f *testing.F) {
 	for _, gpu := range testdata.MptAttestationDataSet.GpuAttestationQuote.GetGpuInfos() {
 		f.Add(false, gpu.GetAttestationReport())
 	}
+	for _, gpu := range testdata.BmsaiSingleGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos() {
+		f.Add(false, gpu.GetAttestationReport())
+	}
+	for _, gpu := range testdata.BmsaiMultiGpuAttestationDataSet.GpuAttestationQuote.GetGpuInfos() {
+		f.Add(false, gpu.GetAttestationReport())
+	}
 
 	f.Fuzz(func(t *testing.T, isSwitch bool, data []byte) {
 		at, _ := fixtureFor(isSwitch)

@@ -12,19 +12,27 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"flag"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-nvattest-tools/bmsai"
+	"github.com/google/go-nvattest-tools/mpt"
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
 	ocsppb "github.com/google/go-nvattest-tools/proto/nvocsp"
 	nvrimpb "github.com/google/go-nvattest-tools/proto/nvrim"
+	nvattestocsp "github.com/google/go-nvattest-tools/server/ocsp"
+	"github.com/google/go-nvattest-tools/server/ocsp/nvidiaocsp"
 	"github.com/google/go-nvattest-tools/server/rim"
 	"github.com/google/go-nvattest-tools/server/verify"
+	"github.com/google/go-nvattest-tools/spt"
 	td "github.com/google/go-nvattest-tools/testing/testdata"
 	nvtest "github.com/google/go-nvattest-tools/testing"
 	"golang.org/x/crypto/ocsp"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"github.com/google/subcommands"
 )
@@ -154,6 +162,22 @@ func TestCommandsFlags(t *testing.T) {
 		}
 		if got, want := cmd.deviceL4CRLFile, "crl.pb"; got != want {
 			t.Errorf("cmd.deviceL4CRLFile = %q, want %q", got, want)
+		}
+		if cmd.requireNVLE {
+			t.Errorf("cmd.requireNVLE default = true, want false")
+		}
+	})
+
+	t.Run("attestCmd_require_nvle_true", func(t *testing.T) {
+		cmd := &attestCmd{}
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		cmd.SetFlags(fs)
+
+		if err := fs.Parse([]string{"--require_nvle=true"}); err != nil {
+			t.Fatalf("Parse() failed: %v", err)
+		}
+		if !cmd.requireNVLE {
+			t.Errorf("cmd.requireNVLE = false, want true")
 		}
 	})
 }
@@ -533,4 +557,474 @@ func TestAttestCmdExecuteOffline(t *testing.T) {
 	if got != subcommands.ExitSuccess {
 		t.Errorf("Execute() = %v, want %v\nStderr: %s", got, subcommands.ExitSuccess, buf.String())
 	}
+}
+
+// TestAttestCmdBmsaiRouting verifies that BMSAI quotes route to bmsai.VerifySystemQuotes,
+// enable AllowOCSPCertHold on the BMSAI path, and wire --require_nvle to RequireNVLE.
+func TestAttestCmdBmsaiRouting(t *testing.T) {
+	dataset := td.BmsaiSingleGpuAttestationDataSet
+	tempDir := t.TempDir()
+	evidenceBytes, err := protojson.Marshal(dataset.GpuAttestationQuote)
+	if err != nil {
+		t.Fatalf("protojson.Marshal() failed: %v", err)
+	}
+	evidenceFile := filepath.Join(tempDir, "bmsai_evidence.json")
+	if err := os.WriteFile(evidenceFile, evidenceBytes, 0644); err != nil {
+		t.Fatalf("os.WriteFile() failed: %v", err)
+	}
+
+	t.Run("bmsai_real_verifier_attempted", func(t *testing.T) {
+		fixedTime := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+		cmd := &attestCmd{
+			device:       deviceGPU,
+			nonce:        hex.EncodeToString(dataset.Nonce),
+			evidenceFile: evidenceFile,
+			now:          &verify.TimeSet{GPUCertChain: fixedTime},
+			newOcspClient: func(*http.Client, string) nvattestocsp.Client {
+				return nvidiaocsp.NewClient(&ocsppb.OCSPResponses{}, &ocsppb.OCSPResponses{}, &ocsppb.DeviceL4RevokedCerts{})
+			},
+		}
+
+		oldStderr := os.Stderr
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe() failed: %v", err)
+		}
+		os.Stderr = writer
+
+		got := cmd.Execute(t.Context(), flag.NewFlagSet("test", flag.ContinueOnError))
+
+		writer.Close()
+		os.Stderr = oldStderr
+		var stderrBuf bytes.Buffer
+		if _, err := io.Copy(&stderrBuf, reader); err != nil {
+			t.Fatalf("io.Copy() failed: %v", err)
+		}
+
+		if got != subcommands.ExitFailure {
+			t.Errorf("Execute() = %v, want %v\nStderr: %s", got, subcommands.ExitFailure, stderrBuf.String())
+		}
+		for _, wantSub := range []string{"BMSAI Verification failed", "GPU-bmsai-single-0", "OCSP status is UNKNOWN"} {
+			if !bytes.Contains(stderrBuf.Bytes(), []byte(wantSub)) {
+				t.Errorf("Execute() stderr = %q, want substring %q", stderrBuf.String(), wantSub)
+			}
+		}
+	})
+
+	wireTests := []struct {
+		name        string
+		requireNVLE bool
+	}{
+		{name: "require_nvle_false", requireNVLE: false},
+		{name: "require_nvle_true", requireNVLE: true},
+	}
+
+	for _, tc := range wireTests {
+		t.Run(tc.name, func(t *testing.T) {
+			var called bool
+			var gotQuote *pb.GpuAttestationQuote
+			var gotOpts bmsai.Options
+			fixedTimeSet := &verify.TimeSet{GPUCertChain: time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)}
+			sentinelRimClient := &nvtest.MockRimClient{}
+			sentinelOcspClient := nvidiaocsp.NewClient(&ocsppb.OCSPResponses{}, &ocsppb.OCSPResponses{}, &ocsppb.DeviceL4RevokedCerts{})
+
+			cmd := &attestCmd{
+				device:        deviceGPU,
+				nonce:         hex.EncodeToString(dataset.Nonce),
+				evidenceFile:  evidenceFile,
+				requireNVLE:   tc.requireNVLE,
+				now:           fixedTimeSet,
+				newRimClient:  func(*http.Client, string) rim.Client { return sentinelRimClient },
+				newOcspClient: func(*http.Client, string) nvattestocsp.Client { return sentinelOcspClient },
+				verifyBmsaiQuotes: func(_ context.Context, quote *pb.GpuAttestationQuote, opts bmsai.Options) (*pb.GpuQuoteState, error) {
+					called = true
+					gotQuote = quote
+					gotOpts = opts
+					return &pb.GpuQuoteState{
+						GpuInfoStates: []*pb.GpuInfoState{{SignatureVerified: true}},
+					}, nil
+				},
+			}
+
+			got := cmd.Execute(t.Context(), flag.NewFlagSet("test", flag.ContinueOnError))
+			if got != subcommands.ExitSuccess {
+				t.Fatalf("Execute() = %v, want %v", got, subcommands.ExitSuccess)
+			}
+			if !called {
+				t.Fatalf("verifyBmsaiQuotes was not called")
+			}
+			if diff := cmp.Diff(dataset.GpuAttestationQuote, gotQuote, protocmp.Transform()); diff != "" {
+				t.Errorf("forwarded GpuAttestationQuote diff (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(dataset.Nonce, gotOpts.Validation.Nonce); diff != "" {
+				t.Errorf("Validation.Nonce diff (-want +got):\n%s", diff)
+			}
+			if !gotOpts.Verification.AllowOCSPCertHold {
+				t.Errorf("Verification.AllowOCSPCertHold = false, want true")
+			}
+			if gotOpts.RequireNVLE != tc.requireNVLE {
+				t.Errorf("RequireNVLE = %t, want %t", gotOpts.RequireNVLE, tc.requireNVLE)
+			}
+			if gotOpts.Validation.GpuArch != pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL {
+				t.Errorf("Validation.GpuArch = %v, want GPU_ARCHITECTURE_BLACKWELL", gotOpts.Validation.GpuArch)
+			}
+			if gotOpts.Verification.GpuOpts.GPUArch != pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL {
+				t.Errorf("Verification.GpuOpts.GPUArch = %v, want GPU_ARCHITECTURE_BLACKWELL", gotOpts.Verification.GpuOpts.GPUArch)
+			}
+			if gotOpts.Verification.GpuOpts.MaxCertChainLength != 5 {
+				t.Errorf("Verification.GpuOpts.MaxCertChainLength = %d, want 5", gotOpts.Verification.GpuOpts.MaxCertChainLength)
+			}
+			if gotOpts.Verification.Now != fixedTimeSet {
+				t.Errorf("Verification.Now = %p, want %p", gotOpts.Verification.Now, fixedTimeSet)
+			}
+			if gotOpts.Validation.NewRimClient == nil || gotOpts.Validation.NewRimClient(nil, "") != sentinelRimClient {
+				t.Errorf("Validation.NewRimClient not wired to attestCmd.newRimClient")
+			}
+			if gotOpts.Verification.NewRimClient == nil || gotOpts.Verification.NewRimClient(nil, "") != sentinelRimClient {
+				t.Errorf("Verification.NewRimClient not wired to attestCmd.newRimClient")
+			}
+			if gotOpts.Verification.NewOcspClient == nil || gotOpts.Verification.NewOcspClient(nil, "") != sentinelOcspClient {
+				t.Errorf("Verification.NewOcspClient not wired to attestCmd.newOcspClient")
+			}
+		})
+	}
+
+	t.Run("bmsai_unverified_signature_state_fails", func(t *testing.T) {
+		cmd := &attestCmd{
+			device:       deviceGPU,
+			nonce:        hex.EncodeToString(dataset.Nonce),
+			evidenceFile: evidenceFile,
+			verifyBmsaiQuotes: func(context.Context, *pb.GpuAttestationQuote, bmsai.Options) (*pb.GpuQuoteState, error) {
+				return &pb.GpuQuoteState{
+					GpuInfoStates: []*pb.GpuInfoState{{SignatureVerified: false}},
+				}, nil
+			},
+		}
+
+		oldStderr := os.Stderr
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe() failed: %v", err)
+		}
+		os.Stderr = writer
+
+		got := cmd.Execute(t.Context(), flag.NewFlagSet("test", flag.ContinueOnError))
+
+		writer.Close()
+		os.Stderr = oldStderr
+		var stderrBuf bytes.Buffer
+		if _, err := io.Copy(&stderrBuf, reader); err != nil {
+			t.Fatalf("io.Copy() failed: %v", err)
+		}
+
+		if got != subcommands.ExitFailure {
+			t.Errorf("Execute() = %v, want %v\nStderr: %s", got, subcommands.ExitFailure, stderrBuf.String())
+		}
+		if !bytes.Contains(stderrBuf.Bytes(), []byte("Report signature invalid")) {
+			t.Errorf("Execute() stderr = %q, want substring %q", stderrBuf.String(), "Report signature invalid")
+		}
+	})
+}
+
+// TestAttestCmdRequireNVLERejectedOnNonBmsaiAndEmptyQuotes verifies that --require_nvle
+// fails closed before verification when the quote is empty or not in BMSAI mode.
+func TestAttestCmdRequireNVLERejectedOnNonBmsaiAndEmptyQuotes(t *testing.T) {
+	sptQuote := &pb.GpuAttestationQuote{
+		GpuInfos: []*pb.GpuInfo{{
+			Uuid:                        "gpu-spt-0",
+			DriverVersion:               td.RawGpuAttestationReportTestData.DriverVersion,
+			VbiosVersion:                td.RawGpuAttestationReportTestData.VBiosVersion,
+			GpuArchitecture:             pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+			AttestationCertificateChain: td.GpuAttestationCertificateChain,
+			AttestationReport:           td.RawGpuAttestationReportTestData.RawAttestationReport,
+		}},
+	}
+
+	tests := []struct {
+		name  string
+		quote *pb.GpuAttestationQuote
+		nonce []byte
+	}{
+		{
+			name:  "spt_quote",
+			quote: sptQuote,
+			nonce: td.RawGpuAttestationReportTestData.Nonce,
+		},
+		{
+			name:  "mpt_quote",
+			quote: td.MptAttestationDataSet.GpuAttestationQuote,
+			nonce: td.MptAttestationDataSet.Nonce,
+		},
+		{
+			name:  "empty_quote",
+			quote: &pb.GpuAttestationQuote{},
+			nonce: td.BmsaiSingleGpuAttestationDataSet.Nonce,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			evidenceBytes, err := protojson.Marshal(tc.quote)
+			if err != nil {
+				t.Fatalf("protojson.Marshal() failed: %v", err)
+			}
+			evidenceFile := filepath.Join(tempDir, "evidence.json")
+			if err := os.WriteFile(evidenceFile, evidenceBytes, 0644); err != nil {
+				t.Fatalf("os.WriteFile() failed: %v", err)
+			}
+
+			var verifierCalled bool
+			cmd := &attestCmd{
+				device:       deviceGPU,
+				nonce:        hex.EncodeToString(tc.nonce),
+				evidenceFile: evidenceFile,
+				requireNVLE:  true,
+				verifySptGpuQuote: func(context.Context, *pb.GpuInfo, spt.Options) (*pb.GpuInfoState, error) {
+					verifierCalled = true
+					return &pb.GpuInfoState{SignatureVerified: true}, nil
+				},
+				verifyMptQuotes: func(context.Context, *pb.GpuAttestationQuote, mpt.Options) (*pb.GpuQuoteState, error) {
+					verifierCalled = true
+					return &pb.GpuQuoteState{GpuInfoStates: []*pb.GpuInfoState{{SignatureVerified: true}}}, nil
+				},
+				verifyBmsaiQuotes: func(context.Context, *pb.GpuAttestationQuote, bmsai.Options) (*pb.GpuQuoteState, error) {
+					verifierCalled = true
+					return &pb.GpuQuoteState{GpuInfoStates: []*pb.GpuInfoState{{SignatureVerified: true}}}, nil
+				},
+			}
+
+			oldStderr := os.Stderr
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe() failed: %v", err)
+			}
+			os.Stderr = writer
+
+			got := cmd.Execute(t.Context(), flag.NewFlagSet("test", flag.ContinueOnError))
+
+			writer.Close()
+			os.Stderr = oldStderr
+			var stderrBuf bytes.Buffer
+			if _, err := io.Copy(&stderrBuf, reader); err != nil {
+				t.Fatalf("io.Copy() failed: %v", err)
+			}
+
+			if got != subcommands.ExitFailure {
+				t.Errorf("Execute() = %v, want %v\nStderr: %s", got, subcommands.ExitFailure, stderrBuf.String())
+			}
+			if verifierCalled {
+				t.Errorf("verifier was called despite --require_nvle rejection")
+			}
+			if !bytes.Contains(stderrBuf.Bytes(), []byte("--require_nvle is only supported")) {
+				t.Errorf("Execute() stderr = %q, want substring %q", stderrBuf.String(), "--require_nvle is only supported")
+			}
+		})
+	}
+}
+
+// TestAttestCmdNonBmsaiAllowOCSPCertHoldFalse verifies that AllowOCSPCertHold remains false
+// on non-BMSAI verification paths (SPT and MPT).
+func TestAttestCmdNonBmsaiAllowOCSPCertHoldFalse(t *testing.T) {
+	t.Run("spt_allow_ocsp_cert_hold_false", func(t *testing.T) {
+		tempDir := t.TempDir()
+		sptQuote := &pb.GpuAttestationQuote{
+			GpuInfos: []*pb.GpuInfo{{
+				Uuid:                        "gpu-spt-0",
+				DriverVersion:               td.RawGpuAttestationReportTestData.DriverVersion,
+				VbiosVersion:                td.RawGpuAttestationReportTestData.VBiosVersion,
+				GpuArchitecture:             pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+				AttestationCertificateChain: td.GpuAttestationCertificateChain,
+				AttestationReport:           td.RawGpuAttestationReportTestData.RawAttestationReport,
+			}},
+		}
+		evidenceBytes, err := protojson.Marshal(sptQuote)
+		if err != nil {
+			t.Fatalf("protojson.Marshal() failed: %v", err)
+		}
+		evidenceFile := filepath.Join(tempDir, "spt_evidence.json")
+		if err := os.WriteFile(evidenceFile, evidenceBytes, 0644); err != nil {
+			t.Fatalf("os.WriteFile() failed: %v", err)
+		}
+
+		var called bool
+		var gotAllowOCSPCertHold bool
+		cmd := &attestCmd{
+			device:       deviceGPU,
+			nonce:        hex.EncodeToString(td.RawGpuAttestationReportTestData.Nonce),
+			evidenceFile: evidenceFile,
+			verifySptGpuQuote: func(_ context.Context, _ *pb.GpuInfo, opts spt.Options) (*pb.GpuInfoState, error) {
+				called = true
+				gotAllowOCSPCertHold = opts.Verification.AllowOCSPCertHold
+				return &pb.GpuInfoState{SignatureVerified: true}, nil
+			},
+		}
+
+		if got := cmd.Execute(t.Context(), flag.NewFlagSet("test", flag.ContinueOnError)); got != subcommands.ExitSuccess {
+			t.Fatalf("Execute() = %v, want %v", got, subcommands.ExitSuccess)
+		}
+		if !called {
+			t.Fatalf("verifySptGpuQuote was not called")
+		}
+		if gotAllowOCSPCertHold {
+			t.Errorf("SPT opts.Verification.AllowOCSPCertHold = true, want false")
+		}
+	})
+
+	t.Run("mpt_allow_ocsp_cert_hold_false", func(t *testing.T) {
+		tempDir := t.TempDir()
+		evidenceBytes, err := protojson.Marshal(td.MptAttestationDataSet.GpuAttestationQuote)
+		if err != nil {
+			t.Fatalf("protojson.Marshal() failed: %v", err)
+		}
+		evidenceFile := filepath.Join(tempDir, "mpt_evidence.json")
+		if err := os.WriteFile(evidenceFile, evidenceBytes, 0644); err != nil {
+			t.Fatalf("os.WriteFile() failed: %v", err)
+		}
+
+		var called bool
+		var gotAllowOCSPCertHold bool
+		cmd := &attestCmd{
+			device:       deviceGPU,
+			nonce:        hex.EncodeToString(td.MptAttestationDataSet.Nonce),
+			evidenceFile: evidenceFile,
+			verifyMptQuotes: func(_ context.Context, _ *pb.GpuAttestationQuote, opts mpt.Options) (*pb.GpuQuoteState, error) {
+				called = true
+				gotAllowOCSPCertHold = opts.Verification.AllowOCSPCertHold
+				return &pb.GpuQuoteState{GpuInfoStates: []*pb.GpuInfoState{{SignatureVerified: true}}}, nil
+			},
+		}
+
+		if got := cmd.Execute(t.Context(), flag.NewFlagSet("test", flag.ContinueOnError)); got != subcommands.ExitSuccess {
+			t.Fatalf("Execute() = %v, want %v", got, subcommands.ExitSuccess)
+		}
+		if !called {
+			t.Fatalf("verifyMptQuotes was not called")
+		}
+		if gotAllowOCSPCertHold {
+			t.Errorf("MPT opts.Verification.AllowOCSPCertHold = true, want false")
+		}
+	})
+}
+
+// TestAttestCmdMixedNonBmsaiThenBmsaiFails verifies that a mixed quote with a non-BMSAI GPU
+// first and a BMSAI GPU second fails closed in the CLI (both MPT-first and SPT-first paths).
+func TestAttestCmdMixedNonBmsaiThenBmsaiFails(t *testing.T) {
+	bmsaiDataset := td.BmsaiSingleGpuAttestationDataSet
+	bmsaiGPU := bmsaiDataset.GpuAttestationQuote.GetGpuInfos()[0]
+
+	t.Run("mpt_first_then_bmsai_fails", func(t *testing.T) {
+		tempDir := t.TempDir()
+		mptGPU := td.MptAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[0]
+		mixedQuote := &pb.GpuAttestationQuote{
+			GpuInfos: []*pb.GpuInfo{mptGPU, bmsaiGPU},
+		}
+		evidenceBytes, err := protojson.Marshal(mixedQuote)
+		if err != nil {
+			t.Fatalf("protojson.Marshal() failed: %v", err)
+		}
+		evidenceFile := filepath.Join(tempDir, "mixed_mpt_bmsai.json")
+		if err := os.WriteFile(evidenceFile, evidenceBytes, 0644); err != nil {
+			t.Fatalf("os.WriteFile() failed: %v", err)
+		}
+
+		cmd := &attestCmd{
+			device:       deviceGPU,
+			nonce:        hex.EncodeToString(td.MptAttestationDataSet.Nonce),
+			evidenceFile: evidenceFile,
+			newRimClient: func(*http.Client, string) rim.Client {
+				return &nvtest.MockRimClient{ErrToReturn: fmt.Errorf("mock rim error")}
+			},
+			newOcspClient: func(*http.Client, string) nvattestocsp.Client {
+				return nvidiaocsp.NewClient(&ocsppb.OCSPResponses{}, &ocsppb.OCSPResponses{}, &ocsppb.DeviceL4RevokedCerts{})
+			},
+		}
+
+		oldStderr := os.Stderr
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe() failed: %v", err)
+		}
+		os.Stderr = writer
+
+		got := cmd.Execute(t.Context(), flag.NewFlagSet("test", flag.ContinueOnError))
+
+		writer.Close()
+		os.Stderr = oldStderr
+		var stderrBuf bytes.Buffer
+		if _, err := io.Copy(&stderrBuf, reader); err != nil {
+			t.Fatalf("io.Copy() failed: %v", err)
+		}
+
+		if got != subcommands.ExitFailure {
+			t.Errorf("Execute() = %v, want %v\nStderr: %s", got, subcommands.ExitFailure, stderrBuf.String())
+		}
+		for _, wantSub := range []string{"MPT Verification failed", `is not in MPT mode (found "BMSAI")`} {
+			if !bytes.Contains(stderrBuf.Bytes(), []byte(wantSub)) {
+				t.Errorf("Execute() stderr = %q, want substring %q", stderrBuf.String(), wantSub)
+			}
+		}
+	})
+
+	t.Run("spt_first_then_bmsai_fails", func(t *testing.T) {
+		tempDir := t.TempDir()
+		sptGPU := &pb.GpuInfo{
+			Uuid:              "gpu-nvdaod-spt-0",
+			GpuArchitecture:   pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			AttestationReport: td.NvdaodGpuAttestationReport,
+		}
+		mixedQuote := &pb.GpuAttestationQuote{
+			GpuInfos: []*pb.GpuInfo{sptGPU, bmsaiGPU},
+		}
+		evidenceBytes, err := protojson.Marshal(mixedQuote)
+		if err != nil {
+			t.Fatalf("protojson.Marshal() failed: %v", err)
+		}
+		evidenceFile := filepath.Join(tempDir, "mixed_spt_bmsai.json")
+		if err := os.WriteFile(evidenceFile, evidenceBytes, 0644); err != nil {
+			t.Fatalf("os.WriteFile() failed: %v", err)
+		}
+
+		fixedTime := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+		cmd := &attestCmd{
+			device:       deviceGPU,
+			nonce:        hex.EncodeToString(bmsaiDataset.Nonce),
+			evidenceFile: evidenceFile,
+			now:          &verify.TimeSet{GPUCertChain: fixedTime},
+			verifySptGpuQuote: func(ctx context.Context, gpuInfo *pb.GpuInfo, opts spt.Options) (*pb.GpuInfoState, error) {
+				if gpuInfo.GetUuid() == sptGPU.GetUuid() {
+					return &pb.GpuInfoState{GpuUuid: gpuInfo.GetUuid(), SignatureVerified: true}, nil
+				}
+				opts.Verification.DisableOCSPCheck = true
+				opts.Verification.DisableRIMCheck = true
+				opts.Validation.DisableRefCheck = true
+				return spt.VerifyGpuQuote(ctx, gpuInfo, opts)
+			},
+		}
+
+		oldStderr := os.Stderr
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe() failed: %v", err)
+		}
+		os.Stderr = writer
+
+		got := cmd.Execute(t.Context(), flag.NewFlagSet("test", flag.ContinueOnError))
+
+		writer.Close()
+		os.Stderr = oldStderr
+		var stderrBuf bytes.Buffer
+		if _, err := io.Copy(&stderrBuf, reader); err != nil {
+			t.Fatalf("io.Copy() failed: %v", err)
+		}
+
+		if got != subcommands.ExitFailure {
+			t.Errorf("Execute() = %v, want %v\nStderr: %s", got, subcommands.ExitFailure, stderrBuf.String())
+		}
+		for _, wantSub := range []string{"GPU 1 SPT Verification failed", "BMSAI verifier"} {
+			if !bytes.Contains(stderrBuf.Bytes(), []byte(wantSub)) {
+				t.Errorf("Execute() stderr = %q, want substring %q", stderrBuf.String(), wantSub)
+			}
+		}
+	})
 }

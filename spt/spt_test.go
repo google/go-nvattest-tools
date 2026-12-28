@@ -4,16 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
+	"github.com/google/go-nvattest-tools/server/utility"
 	"github.com/google/go-nvattest-tools/server/validate"
 	"github.com/google/go-nvattest-tools/server/verify"
 	td "github.com/google/go-nvattest-tools/testing/testdata"
 	testmock "github.com/google/go-nvattest-tools/testing"
 	"golang.org/x/crypto/ocsp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 func TestVerifyGpuQuote(t *testing.T) {
@@ -177,5 +180,104 @@ func TestVerifyGpuQuoteWithActualData(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantState, gotInfoState, protocmp.Transform()); diff != "" {
 		t.Errorf("VerifyGpuQuote() returned diff (-want +got):\n%s", diff)
+	}
+}
+
+// TestVerifyGpuQuoteRejectsBMSAI verifies that spt.VerifyGpuQuote rejects BMSAI reports after
+// signature verification while leaving unknown and malformed feature flags unchanged.
+func TestVerifyGpuQuoteRejectsBMSAI(t *testing.T) {
+	dataset := td.BmsaiSingleGpuAttestationDataSet
+	bmsaiGPU := dataset.GpuAttestationQuote.GetGpuInfos()[0]
+	fixedTime := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("real_bmsai_single_gpu_rejected", func(t *testing.T) {
+		opts := Options{
+			Verification: verify.Options{
+				DisableOCSPCheck: true,
+				DisableRIMCheck:  true,
+				Now:              &verify.TimeSet{GPUCertChain: fixedTime},
+				GpuOpts: verify.GPUOpts{
+					GPUArch:            pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+					MaxCertChainLength: 5,
+				},
+			},
+			Validation: validate.Options{
+				Nonce:           dataset.Nonce,
+				DisableRefCheck: true,
+				GpuArch:         pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			},
+		}
+		state, err := VerifyGpuQuote(t.Context(), bmsaiGPU, opts)
+		if !errors.Is(err, utility.ErrBMSAIModeUnsupported) {
+			t.Fatalf("VerifyGpuQuote(BMSAI) error = %v, want errors.Is(_, utility.ErrBMSAIModeUnsupported)", err)
+		}
+		if !strings.Contains(err.Error(), bmsaiGPU.GetUuid()) {
+			t.Errorf("VerifyGpuQuote(BMSAI) error = %q, want GPU UUID %q", err.Error(), bmsaiGPU.GetUuid())
+		}
+		if state != nil {
+			t.Errorf("VerifyGpuQuote(BMSAI) state = %+v, want nil", state)
+		}
+	})
+
+	t.Run("tampered_bmsai_fails_signature_before_mode_check", func(t *testing.T) {
+		tampered := proto.Clone(bmsaiGPU).(*pb.GpuInfo)
+		tampered.AttestationReport[len(tampered.AttestationReport)-1] ^= 0xFF
+		opts := Options{
+			Verification: verify.Options{
+				DisableOCSPCheck: true,
+				DisableRIMCheck:  true,
+				Now:              &verify.TimeSet{GPUCertChain: fixedTime},
+				GpuOpts: verify.GPUOpts{
+					GPUArch:            pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+					MaxCertChainLength: 5,
+				},
+			},
+			Validation: validate.Options{
+				Nonce:           dataset.Nonce,
+				DisableRefCheck: true,
+				GpuArch:         pb.GpuArchitectureType_GPU_ARCHITECTURE_BLACKWELL,
+			},
+		}
+		_, err := VerifyGpuQuote(t.Context(), tampered, opts)
+		if !errors.Is(err, verify.ErrSignatureVerificationFailed) {
+			t.Errorf("VerifyGpuQuote(tampered BMSAI) error = %v, want ErrSignatureVerificationFailed", err)
+		}
+		if errors.Is(err, utility.ErrBMSAIModeUnsupported) {
+			t.Errorf("VerifyGpuQuote(tampered BMSAI) error = %v, want signature error before mode rejection", err)
+		}
+	})
+
+	nonBmsaiCases := []struct {
+		name      string
+		rawReport []byte
+	}{
+		{
+			name:      "unknown_feature_flag_unchanged",
+			rawReport: testmock.BuildRawReportWithFeatureFlag([]byte{99}),
+		},
+		{
+			name:      "malformed_feature_flag_unchanged",
+			rawReport: testmock.BuildRawReportWithFeatureFlag([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9}),
+		},
+	}
+
+	for _, tc := range nonBmsaiCases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{
+				verifyGpuInfo: func(context.Context, *pb.GpuInfo, verify.Options) (*pb.GpuInfoState, error) {
+					return &pb.GpuInfoState{GpuUuid: "gpu-non-bmsai", SignatureVerified: true}, nil
+				},
+				validateAttestationReport: func(context.Context, []byte, validate.Options) error {
+					return nil
+				},
+			}
+			state, err := VerifyGpuQuote(t.Context(), &pb.GpuInfo{Uuid: "gpu-non-bmsai", AttestationReport: tc.rawReport}, opts)
+			if err != nil {
+				t.Fatalf("VerifyGpuQuote() unexpected error: %v", err)
+			}
+			if !state.GetMeasurementsMatched() {
+				t.Errorf("VerifyGpuQuote() MeasurementsMatched = false, want true")
+			}
+		})
 	}
 }

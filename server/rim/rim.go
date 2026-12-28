@@ -38,6 +38,8 @@ var (
 	ErrRimSchemaValidationFailed = errors.New("RIM Schema validation failed")
 	// ErrRimSignatureVerificationFailed is returned when the signature verification fails.
 	ErrRimSignatureVerificationFailed = errors.New("RIM signature verification failed")
+	// ErrRIMNotFound is returned when a requested RIM ID is not found.
+	ErrRIMNotFound = errors.New("RIM not found")
 )
 
 const (
@@ -47,6 +49,9 @@ const (
 	serviceKeyHeader = "Authorization"
 	// serviceKeyValueFormat is the format string for the service key value in the Authorization header.
 	serviceKeyValueFormat = "Bearer %s" // Assuming "Bearer" token type
+	// maxErrorResponseDrainBytes is the maximum number of bytes drained from a non-200 HTTP response body
+	// so the underlying TCP connection can be reused.
+	maxErrorResponseDrainBytes = 4096
 
 	// OpaqueDataRIMIndexBase is the minimum measurement index in a RIM that represents an opaque data record.
 	OpaqueDataRIMIndexBase = 0x1000
@@ -61,6 +66,7 @@ type Client interface {
 	// ListRIMs lists the available RIMs (Reference Integrity Manifests).
 	ListRIMs(ctx context.Context) ([]string, error)
 	// FetchRIM fetches the RIM (Reference Integrity Manifest) with the given ID.
+	// Implementations must return an error wrapping ErrRIMNotFound when rimID does not exist.
 	FetchRIM(ctx context.Context, rimID string) (rimContent []byte, err error)
 }
 
@@ -97,6 +103,7 @@ type rimResponse struct {
 }
 
 // ListRIMs lists all the Nvidia RIM (Reference Integrity Manifests) IDs.
+// It returns an error on any non-200 HTTP response status code.
 func (c *DefaultNvidiaClient) ListRIMs(ctx context.Context) ([]string, error) {
 	rimIDsURL, err := url.JoinPath(nvidiaRIMServiceURL, "ids")
 	if err != nil {
@@ -119,6 +126,10 @@ func (c *DefaultNvidiaClient) ListRIMs(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("sending GET request to %s: %w", rimIDsURL, err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorResponseDrainBytes))
+		return nil, fmt.Errorf("listing RIMs: unexpected HTTP status %d", resp.StatusCode)
+	}
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
@@ -132,6 +143,8 @@ func (c *DefaultNvidiaClient) ListRIMs(ctx context.Context) ([]string, error) {
 }
 
 // FetchRIM is the default implementation for the FetchRIM function of Client Interface.
+// It returns an error wrapping ErrRIMNotFound on HTTP 404, and an error on any other non-200 HTTP
+// response status code.
 // Reference to equivalent nvtrust library logic : https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/cc_admin_utils.py#L392
 func (c *DefaultNvidiaClient) FetchRIM(ctx context.Context, rimID string) (rimContent []byte, err error) {
 	rimURL, err := url.JoinPath(nvidiaRIMServiceURL, rimID)
@@ -155,6 +168,14 @@ func (c *DefaultNvidiaClient) FetchRIM(ctx context.Context, rimID string) (rimCo
 		return nil, fmt.Errorf("sending GET request to %s: %w", rimURL, err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorResponseDrainBytes))
+		return nil, fmt.Errorf("fetching RIM %q: %w", rimID, ErrRIMNotFound)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorResponseDrainBytes))
+		return nil, fmt.Errorf("fetching RIM %q: unexpected HTTP status %d", rimID, resp.StatusCode)
+	}
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)

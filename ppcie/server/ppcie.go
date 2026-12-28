@@ -89,6 +89,12 @@ func VerifySystemQuotes(ctx context.Context, gpuQuote *nvattestpb.GpuAttestation
 			continue
 		}
 
+		if err := utility.RejectBMSAIMode(gpuInfo.GetAttestationReport()); err != nil {
+			allErrs = append(allErrs, fmt.Errorf("GPU UUID %q: %w", gpuInfo.GetUuid(), err))
+			gpuQuoteState.GpuInfoStates = append(gpuQuoteState.GpuInfoStates, gpuInfoState)
+			continue
+		}
+
 		// Set the driver and VBIOS versions based on the GPU info.
 		opts.GPUValidationOpts.DriverVersion = gpuInfo.GetDriverVersion()
 		opts.GPUValidationOpts.VBiosVersion = gpuInfo.GetVbiosVersion()

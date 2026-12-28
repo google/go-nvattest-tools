@@ -46,7 +46,14 @@ func VerifySystemQuotes(ctx context.Context, quote *pb.GpuAttestationQuote, opts
 			continue
 		}
 
-		// 3. Verification succeeded, so proceed with validation.
+		// 3. Reject BMSAI-mode reports after the report signature has been verified.
+		if err := utility.RejectBMSAIMode(gpuInfo.GetAttestationReport()); err != nil {
+			allErrs = append(allErrs, fmt.Errorf("GPU UUID %q: %w", gpuInfo.GetUuid(), err))
+			quoteState.GpuInfoStates = append(quoteState.GpuInfoStates, gpuInfoState)
+			continue
+		}
+
+		// 4. Verification succeeded, so proceed with validation.
 		opts.Validation.DriverVersion = gpuInfo.GetDriverVersion()
 		opts.Validation.VBiosVersion = gpuInfo.GetVbiosVersion()
 
@@ -57,7 +64,7 @@ func VerifySystemQuotes(ctx context.Context, quote *pb.GpuAttestationQuote, opts
 			gpuInfoState.MeasurementsMatched = true
 		}
 
-		// 4. Safe append: gpuInfoState is guaranteed to be non-nil here due to the 'continue' above.
+		// 5. Safe append: gpuInfoState is guaranteed to be non-nil here due to the 'continue' above.
 		quoteState.GpuInfoStates = append(quoteState.GpuInfoStates, gpuInfoState)
 	}
 

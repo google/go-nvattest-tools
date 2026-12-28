@@ -1764,8 +1764,12 @@ type GpuInfoState struct {
 	MeasurementsMatched bool `protobuf:"varint,9,opt,name=measurements_matched,json=measurementsMatched,proto3" json:"measurements_matched,omitempty"`
 	// The verified attestation certificate chain for the GPU device.
 	AttestationCertificateChain []byte `protobuf:"bytes,10,opt,name=attestation_certificate_chain,json=attestationCertificateChain,proto3" json:"attestation_certificate_chain,omitempty"`
-	unknownFields               protoimpl.UnknownFields
-	sizeCache                   protoimpl.SizeCache
+	// True if NVLink Encryption (NVLE) is enabled in the GPU attestation report.
+	NvleEnabled *bool `protobuf:"varint,11,opt,name=nvle_enabled,json=nvleEnabled,proto3,oneof" json:"nvle_enabled,omitempty"`
+	// Attestation mode parsed from the GPU attestation report (e.g., "BMSAI").
+	Mode          string `protobuf:"bytes,12,opt,name=mode,proto3" json:"mode,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GpuInfoState) Reset() {
@@ -1866,6 +1870,20 @@ func (x *GpuInfoState) GetAttestationCertificateChain() []byte {
 		return x.AttestationCertificateChain
 	}
 	return nil
+}
+
+func (x *GpuInfoState) GetNvleEnabled() bool {
+	if x != nil && x.NvleEnabled != nil {
+		return *x.NvleEnabled
+	}
+	return false
+}
+
+func (x *GpuInfoState) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
 }
 
 // SwitchInfoState details the outcome of all Switch verification checks for a
@@ -2176,7 +2194,7 @@ const file_nvattest_proto_rawDesc = "" +
 	"\x10schema_validated\x18\x01 \x01(\bR\x0fschemaValidated\x12'\n" +
 	"\x0fversion_matched\x18\x02 \x01(\bR\x0eversionMatched\x12-\n" +
 	"\x12signature_verified\x18\x03 \x01(\bR\x11signatureVerified\x12;\n" +
-	"\x0fcert_chain_ocsp\x18\x04 \x01(\v2\x13.nvattest.OcspStateR\rcertChainOcsp\"\xdd\x03\n" +
+	"\x0fcert_chain_ocsp\x18\x04 \x01(\v2\x13.nvattest.OcspStateR\rcertChainOcsp\"\xaa\x04\n" +
 	"\fGpuInfoState\x12\x19\n" +
 	"\bgpu_uuid\x18\x01 \x01(\tR\agpuUuid\x12%\n" +
 	"\x0edriver_version\x18\x02 \x01(\tR\rdriverVersion\x12#\n" +
@@ -2190,7 +2208,10 @@ const file_nvattest_proto_rawDesc = "" +
 	"\tvbios_rim\x18\b \x01(\v2\x12.nvattest.RimStateR\bvbiosRim\x121\n" +
 	"\x14measurements_matched\x18\t \x01(\bR\x13measurementsMatched\x12B\n" +
 	"\x1dattestation_certificate_chain\x18\n" +
-	" \x01(\fR\x1battestationCertificateChain\"\x88\x03\n" +
+	" \x01(\fR\x1battestationCertificateChain\x12&\n" +
+	"\fnvle_enabled\x18\v \x01(\bH\x00R\vnvleEnabled\x88\x01\x01\x12\x12\n" +
+	"\x04mode\x18\f \x01(\tR\x04modeB\x0f\n" +
+	"\r_nvle_enabled\"\x88\x03\n" +
 	"\x0fSwitchInfoState\x12\x1f\n" +
 	"\vswitch_uuid\x18\x01 \x01(\tR\n" +
 	"switchUuid\x12!\n" +
@@ -2354,6 +2375,7 @@ func file_nvattest_proto_init() {
 		(*OpaqueFieldData_SwitchTopology)(nil),
 		(*OpaqueFieldData_Value)(nil),
 	}
+	file_nvattest_proto_msgTypes[20].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

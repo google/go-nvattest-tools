@@ -12,6 +12,7 @@ import (
 	"github.com/google/subcommands"
 
 	"github.com/google/go-nvattest-tools/abi"
+	"github.com/google/go-nvattest-tools/bmsai"
 	"github.com/google/go-nvattest-tools/client"
 	"github.com/google/go-nvattest-tools/mpt"
 	"github.com/google/go-nvattest-tools/ppcie/server"
@@ -31,16 +32,20 @@ import (
 )
 
 type attestCmd struct {
-	device          string
-	nonce           string
-	evidenceFile    string
-	rimsFile        string
-	rimsOCSPFile    string
-	deviceOCSPFile  string
-	deviceL4CRLFile string
-	now             *verify.TimeSet
-	newRimClient    func(httpClient *http.Client, serviceKey string) rim.Client
-	newOcspClient   func(httpClient *http.Client, serviceKey string) nvattestocsp.Client
+	device            string
+	nonce             string
+	evidenceFile      string
+	rimsFile          string
+	rimsOCSPFile      string
+	deviceOCSPFile    string
+	deviceL4CRLFile   string
+	requireNVLE       bool
+	now               *verify.TimeSet
+	newRimClient      func(httpClient *http.Client, serviceKey string) rim.Client
+	newOcspClient     func(httpClient *http.Client, serviceKey string) nvattestocsp.Client
+	verifySptGpuQuote func(context.Context, *pb.GpuInfo, spt.Options) (*pb.GpuInfoState, error)
+	verifyMptQuotes   func(context.Context, *pb.GpuAttestationQuote, mpt.Options) (*pb.GpuQuoteState, error)
+	verifyBmsaiQuotes func(context.Context, *pb.GpuAttestationQuote, bmsai.Options) (*pb.GpuQuoteState, error)
 }
 
 func (*attestCmd) Name() string     { return "attest" }
@@ -58,6 +63,7 @@ func (c *attestCmd) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.rimsOCSPFile, "rims_ocsp_file", "", "Path to rims_ocsp.textproto")
 	f.StringVar(&c.deviceOCSPFile, "device_ocsp_file", "", "Path to device_ocsp.textproto")
 	f.StringVar(&c.deviceL4CRLFile, "device_l4_crl_file", "", "Path to L4 CRL textproto")
+	f.BoolVar(&c.requireNVLE, "require_nvle", false, "require NVLink Encryption (NVLE) to be enabled for BMSAI verification")
 }
 
 func (c *attestCmd) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) subcommands.ExitStatus {
@@ -186,7 +192,7 @@ func (c *attestCmd) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) subc
 			}
 		}
 
-		// Auto-detect the operating mode (MPT, SPT, PPCIe)
+		// Auto-detect the operating mode (MPT, SPT, PPCIe, BMSAI)
 		// based on the OpaqueDataFeatureFlag embedded inside the attestation report.
 		mode := abi.SPTMode
 		if len(gpuQuote.GetGpuInfos()) > 0 {
@@ -201,6 +207,11 @@ func (c *attestCmd) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) subc
 			}
 		}
 
+		if c.requireNVLE && (len(gpuQuote.GetGpuInfos()) == 0 || mode != abi.BMSAIMode) {
+			fmt.Fprintf(os.Stderr, "--require_nvle is only supported for non-empty BMSAI GPU quotes (detected mode %q, %d GPUs)\n", mode, len(gpuQuote.GetGpuInfos()))
+			return subcommands.ExitFailure
+		}
+
 		var state *pb.GpuQuoteState
 		switch mode {
 		case abi.SPTMode, abi.LegacyMode:
@@ -211,8 +222,12 @@ func (c *attestCmd) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) subc
 				Validation:   valOpts,
 				Verification: verOpts,
 			}
+			verifySpt := c.verifySptGpuQuote
+			if verifySpt == nil {
+				verifySpt = spt.VerifyGpuQuote
+			}
 			for i, gpuInfo := range gpuQuote.GetGpuInfos() {
-				gpuState, err := spt.VerifyGpuQuote(ctx, gpuInfo, sptOpts)
+				gpuState, err := verifySpt(ctx, gpuInfo, sptOpts)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "GPU %d SPT Verification failed: %v\n", i, err)
 					return subcommands.ExitFailure
@@ -235,10 +250,32 @@ func (c *attestCmd) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) subc
 				Validation:   valOpts,
 				Verification: verOpts,
 			}
+			verifyMpt := c.verifyMptQuotes
+			if verifyMpt == nil {
+				verifyMpt = mpt.VerifySystemQuotes
+			}
 			var err error
-			state, err = mpt.VerifySystemQuotes(ctx, gpuQuote, mptOpts)
+			state, err = verifyMpt(ctx, gpuQuote, mptOpts)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "MPT Verification failed: %v\n", err)
+				return subcommands.ExitFailure
+			}
+		case abi.BMSAIMode:
+			// NVIDIA's OCSP reports "certificate hold" for the BMSAI RIM signing certificate.
+			verOpts.AllowOCSPCertHold = true
+			bmsaiOpts := bmsai.Options{
+				Validation:   valOpts,
+				Verification: verOpts,
+				RequireNVLE:  c.requireNVLE,
+			}
+			verifyBmsai := c.verifyBmsaiQuotes
+			if verifyBmsai == nil {
+				verifyBmsai = bmsai.VerifySystemQuotes
+			}
+			var err error
+			state, err = verifyBmsai(ctx, gpuQuote, bmsaiOpts)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "BMSAI Verification failed: %v\n", err)
 				return subcommands.ExitFailure
 			}
 		default:
