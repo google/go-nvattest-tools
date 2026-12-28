@@ -1,4 +1,5 @@
 package nscq
+
 // Return enumeration from nscq/nscq.h
 // The auto-generated code via #c-for-go does not convert integer return codes to error type as usually seen in Go.
 //
@@ -29,6 +30,7 @@ const (
 	Warning                    Return = 1
 	ErrorInvalidUUID           Return = -2
 	ErrorResourceNotMountable  Return = -3
+	ErrorOverflow              Return = -4
 	ErrorUnexpectedValue       Return = -5
 	ErrorUnspecified           Return = -128
 	ErrorLibraryNotLoaded      Return = -129
