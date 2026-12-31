@@ -10,10 +10,10 @@ import (
 	"time"
 	"unsafe"
 
-	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
-	nscqmock "github.com/google/go-nvattest-tools/internal/nvnscq/pkg/nscq/mock"
+	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/google/go-nvattest-tools/internal/nvnscq/pkg/nscq"
+	nscqmock "github.com/google/go-nvattest-tools/internal/nvnscq/pkg/nscq/mock"
 	"github.com/google/go-nvattest-tools/testing/testdata"
 	"golang.org/x/crypto/ocsp"
 )
@@ -307,7 +307,7 @@ type MockRimData struct {
 }
 
 // ValidateSchema provides a mock implementation of the ValidateSchema function for RIM data.
-func (m *MockRimData) ValidateSchema(SchemaPath string) error {
+func (m *MockRimData) ValidateSchema() error {
 	return m.MockSchemaErr
 }
 

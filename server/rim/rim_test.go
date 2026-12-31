@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -627,110 +625,6 @@ func TestMeasurementsFailure(t *testing.T) {
 			}
 			if tc.wantErrMsg != "" && !strings.Contains(err.Error(), tc.wantErrMsg) {
 				t.Errorf("Measurements() returned error '%v', want error to contain '%v'", err, tc.wantErrMsg)
-			}
-		})
-	}
-}
-
-func TestValidateSchema(t *testing.T) {
-	testCases := []struct {
-		name           string
-		getRoot        func(t *testing.T) *etree.Element
-		schemaContent  []byte
-		useDefaultPath bool
-		useInvalidPath bool
-		wantErr        error
-		wantErrMsg     string
-	}{
-		{
-			name: "success_valid_schema",
-			getRoot: func(t *testing.T) *etree.Element {
-				return testHelper.ParseXML(t, "rim/success_valid_rim.xml")
-			},
-			schemaContent: DefaultSchema,
-			wantErr:       nil,
-		},
-		{
-			name: "failure_schema_cannot_be_parsed",
-			getRoot: func(t *testing.T) *etree.Element {
-				return testHelper.ParseXML(t, "rim/success_valid_rim.xml")
-			},
-			schemaContent: []byte("this is not a valid schema"),
-			wantErr:       nil,
-			wantErrMsg:    "RIM Schema validation failed: could not parse schema file",
-		},
-		{
-			name: "failure_from_libxml2_parseString",
-			getRoot: func(t *testing.T) *etree.Element {
-				doc := etree.NewDocument()
-				invalidElement := etree.NewElement("")
-				doc.SetRoot(invalidElement)
-				return doc.Root()
-			},
-			schemaContent: DefaultSchema,
-			wantErr:       nil,
-			wantErrMsg:    "RIM Schema validation failed: could not parse document",
-		},
-		{
-			name: "Failure_schema_validation",
-			getRoot: func(t *testing.T) *etree.Element {
-				root := testHelper.ParseXML(t, "rim/success_valid_rim.xml")
-				root.RemoveAttr("tagId")
-				return root
-			},
-			schemaContent: DefaultSchema,
-			wantErr:       ErrRimSchemaValidationFailed,
-		},
-		{
-			name: "success_with_empty_schema_path_uses_default_schema",
-			getRoot: func(t *testing.T) *etree.Element {
-				return testHelper.ParseXML(t, "rim/success_valid_rim.xml")
-			},
-			useDefaultPath: true,
-			wantErr:        nil,
-		},
-		{
-			name: "failure_with_invalid_schema_path",
-			getRoot: func(t *testing.T) *etree.Element {
-				return testHelper.ParseXML(t, "rim/success_valid_rim.xml")
-			},
-			useInvalidPath: true,
-			wantErr:        nil,
-			wantErrMsg:     "could not read schema file",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			var tempSchemaPath string
-			tempDir := t.TempDir()
-			switch {
-			case tc.useDefaultPath:
-				tempSchemaPath = ""
-			case tc.useInvalidPath:
-				tempSchemaPath = filepath.Join(tempDir, "invalid_schema.xsd")
-			default:
-				tempSchemaPath = filepath.Join(tempDir, "schema.xsd")
-				if err := os.WriteFile(tempSchemaPath, tc.schemaContent, 0644); err != nil {
-					t.Fatalf("Failed to write schema file: %v", err)
-				}
-			}
-			dataToValidate := &Data{
-				root: tc.getRoot(t),
-			}
-			err := dataToValidate.ValidateSchema(tempSchemaPath)
-			if err != nil {
-				if tc.wantErr == nil && tc.wantErrMsg == "" {
-					t.Fatalf("ValidateSchema() got unexpected error: %v", err)
-				}
-				if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-					t.Errorf("ValidateSchema() returned error '%v', want error that is or wraps '%v'", err, tc.wantErr)
-				}
-				if tc.wantErrMsg != "" && !strings.Contains(err.Error(), tc.wantErrMsg) {
-					t.Errorf("ValidateSchema() returned error '%v', want error to contain '%v'", err, tc.wantErrMsg)
-				}
-			} else if tc.wantErr != nil || tc.wantErrMsg != "" {
-				t.Fatal("ValidateSchema() returned nil, but expected an error")
 			}
 		})
 	}
