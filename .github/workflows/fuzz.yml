@@ -16,6 +16,8 @@ jobs:
             target: FuzzRawAttestationReportToProto
           - pkg: ./server/utility
             target: FuzzFormatVbiosVersion
+          - pkg: ./server/validate
+            target: FuzzAttestationReport
           - pkg: ./server/verify
             target: FuzzParsePEMCertificateChain
     steps:

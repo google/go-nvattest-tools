@@ -29,6 +29,7 @@ const (
 	Warning                    Return = 1
 	ErrorInvalidUUID           Return = -2
 	ErrorResourceNotMountable  Return = -3
+	ErrorOverflow              Return = -4
 	ErrorUnexpectedValue       Return = -5
 	ErrorUnspecified           Return = -128
 	ErrorLibraryNotLoaded      Return = -129

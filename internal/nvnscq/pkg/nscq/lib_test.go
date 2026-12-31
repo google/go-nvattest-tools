@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"unsafe"
 
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
@@ -802,4 +803,303 @@ func TestSwitchAttestationCertificateChain(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCopyCBytes(t *testing.T) {
+	t.Run("copies_data_independently", func(t *testing.T) {
+		src := []uint8{10, 20, 30, 40}
+		got, ret := copyCBytes(unsafe.Pointer(&src[0]), uint32(len(src)), maxAttestationReportSize)
+		require.Equal(t, Success, ret)
+		require.Equal(t, []uint8{10, 20, 30, 40}, got)
+
+		// Mutate source buffer to verify returned slice is an independent Go copy.
+		src[0] = 99
+		src[3] = 88
+		require.Equal(t, []uint8{10, 20, 30, 40}, got)
+	})
+
+	t.Run("zero_size_returns_empty_slice", func(t *testing.T) {
+		got, ret := copyCBytes(nil, 0, maxAttestationReportSize)
+		require.Equal(t, Success, ret)
+		require.Empty(t, got)
+	})
+
+	t.Run("exact_max_report_size", func(t *testing.T) {
+		src := make([]uint8, maxAttestationReportSize)
+		src[0] = 0xAA
+		src[len(src)-1] = 0xBB
+		got, ret := copyCBytes(unsafe.Pointer(&src[0]), maxAttestationReportSize, maxAttestationReportSize)
+		require.Equal(t, Success, ret)
+		require.Equal(t, src, got)
+	})
+
+	t.Run("overflow_report_size", func(t *testing.T) {
+		src := []uint8{1}
+		got, ret := copyCBytes(unsafe.Pointer(&src[0]), maxAttestationReportSize+1, maxAttestationReportSize)
+		require.Equal(t, ErrorOverflow, ret)
+		require.Nil(t, got)
+	})
+
+	t.Run("overflow_cert_chain_size", func(t *testing.T) {
+		src := []uint8{1}
+		got, ret := copyCBytes(unsafe.Pointer(&src[0]), maxAttestationCertChainSize+1, maxAttestationCertChainSize)
+		require.Equal(t, ErrorOverflow, ret)
+		require.Nil(t, got)
+	})
+
+	t.Run("nil_pointer_with_nonzero_size", func(t *testing.T) {
+		got, ret := copyCBytes(nil, 4, maxAttestationReportSize)
+		require.Equal(t, ErrorNilReference, ret)
+		require.Nil(t, got)
+	})
+}
+
+func TestAttestationReportCallbackCGo(t *testing.T) {
+	l := newTestLibrary(&dynamicLibraryMock{})
+	require.Equal(t, Success, l.Init())
+	defer l.Shutdown()
+
+	session := &Session{}
+	var nonce [NonceLength]uint8
+	l.nscqBindings.(*mockBindings).setInputFunc = func(*Session, uint32, string, uint32) Return {
+		return Success
+	}
+
+	t.Run("valid_payload_survives_stack_overwrite", func(t *testing.T) {
+		want := []uint8{1, 2, 3, 4}
+		l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, lib *library) Return {
+			invokeAttestationReportCallbackForTest(want, uint32(len(want)), Success, lib.handle)
+			return Success
+		}
+		got, ret := l.SwitchAttestationReport(session, nonce, "uuid-valid")
+		require.Equal(t, Success, ret)
+		require.Equal(t, want, got)
+	})
+
+	t.Run("exact_max_size_survives_stack_overwrite", func(t *testing.T) {
+		want := make([]uint8, maxAttestationReportSize)
+		for i := range want {
+			want[i] = uint8(i % 251)
+		}
+		l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, lib *library) Return {
+			invokeAttestationReportCallbackForTest(want, maxAttestationReportSize, Success, lib.handle)
+			return Success
+		}
+		got, ret := l.SwitchAttestationReport(session, nonce, "uuid-max")
+		require.Equal(t, Success, ret)
+		require.Equal(t, want, got)
+	})
+
+	t.Run("overflow_size_rejected", func(t *testing.T) {
+		l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, lib *library) Return {
+			invokeAttestationReportCallbackForTest([]uint8{1, 2, 3}, maxAttestationReportSize+1, Success, lib.handle)
+			return Success
+		}
+		got, ret := l.SwitchAttestationReport(session, nonce, "uuid-overflow")
+		require.Equal(t, ErrorOverflow, ret)
+		require.Nil(t, got)
+	})
+
+	t.Run("zero_size_rejected", func(t *testing.T) {
+		l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, lib *library) Return {
+			invokeAttestationReportCallbackForTest(nil, 0, Success, lib.handle)
+			return Success
+		}
+		got, ret := l.SwitchAttestationReport(session, nonce, "uuid-zero")
+		require.Equal(t, ErrorUnexpectedValue, ret)
+		require.Nil(t, got)
+	})
+
+	t.Run("zero_handle_does_not_panic", func(t *testing.T) {
+		require.NotPanics(t, func() {
+			dispatchAttestationReportCallback(nil, 0, 0)
+			dispatchAttestationReportCallback(nil, -128, 0)
+			invokeAttestationReportCallbackForTest([]uint8{1, 2}, 2, Success, 0)
+		})
+	})
+}
+
+func TestAttestationCertificateChainCallbackCGo(t *testing.T) {
+	l := newTestLibrary(&dynamicLibraryMock{})
+	require.Equal(t, Success, l.Init())
+	defer l.Shutdown()
+
+	session := &Session{}
+
+	t.Run("valid_payload_survives_stack_overwrite", func(t *testing.T) {
+		want := []uint8{7, 8, 9, 10}
+		l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, lib *library) Return {
+			invokeAttestationCertChainCallbackForTest(want, uint32(len(want)), Success, lib.handle)
+			return Success
+		}
+		got, ret := l.SwitchAttestationCertificateChain(session, "uuid-valid")
+		require.Equal(t, Success, ret)
+		require.Equal(t, want, got)
+	})
+
+	t.Run("exact_max_size_survives_stack_overwrite", func(t *testing.T) {
+		want := make([]uint8, maxAttestationCertChainSize)
+		for i := range want {
+			want[i] = uint8(i % 251)
+		}
+		l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, lib *library) Return {
+			invokeAttestationCertChainCallbackForTest(want, maxAttestationCertChainSize, Success, lib.handle)
+			return Success
+		}
+		got, ret := l.SwitchAttestationCertificateChain(session, "uuid-max")
+		require.Equal(t, Success, ret)
+		require.Equal(t, want, got)
+	})
+
+	t.Run("overflow_size_rejected", func(t *testing.T) {
+		l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, lib *library) Return {
+			invokeAttestationCertChainCallbackForTest([]uint8{1, 2, 3}, maxAttestationCertChainSize+1, Success, lib.handle)
+			return Success
+		}
+		got, ret := l.SwitchAttestationCertificateChain(session, "uuid-overflow")
+		require.Equal(t, ErrorOverflow, ret)
+		require.Nil(t, got)
+	})
+
+	t.Run("zero_size_rejected", func(t *testing.T) {
+		l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, lib *library) Return {
+			invokeAttestationCertChainCallbackForTest(nil, 0, Success, lib.handle)
+			return Success
+		}
+		got, ret := l.SwitchAttestationCertificateChain(session, "uuid-zero")
+		require.Equal(t, ErrorUnexpectedValue, ret)
+		require.Nil(t, got)
+	})
+
+	t.Run("zero_handle_does_not_panic", func(t *testing.T) {
+		require.NotPanics(t, func() {
+			dispatchAttestationCertificateChainCallback(nil, 0, 0)
+			dispatchAttestationCertificateChainCallback(nil, -128, 0)
+			invokeAttestationCertChainCallbackForTest([]uint8{1, 2}, 2, Success, 0)
+		})
+	})
+}
+
+func TestAttestationReportCallbackErrorAndStaleState(t *testing.T) {
+	l := newTestLibrary(&dynamicLibraryMock{})
+	require.Equal(t, Success, l.Init())
+	defer l.Shutdown()
+
+	session := &Session{}
+	var nonce [NonceLength]uint8
+	l.nscqBindings.(*mockBindings).setInputFunc = func(*Session, uint32, string, uint32) Return {
+		return Success
+	}
+
+	// First call succeeds and populates lastAttestationReport.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, lib *library) Return {
+		invokeAttestationReportCallbackForTest([]uint8{1, 2, 3, 4}, 4, Success, lib.handle)
+		return Success
+	}
+	report, ret := l.SwitchAttestationReport(session, nonce, "uuid-1")
+	require.Equal(t, Success, ret)
+	require.Equal(t, []uint8{1, 2, 3, 4}, report)
+
+	// Second call: observe returns Success, but callback reports error with NULL data.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, lib *library) Return {
+		dispatchAttestationReportCallback(nil, -128, lib.handle)
+		return Success
+	}
+	report, ret = l.SwitchAttestationReport(session, nonce, "uuid-2")
+	require.Equal(t, ErrorUnspecified, ret)
+	require.Nil(t, report)
+
+	// Immediately follow the failed callback with a no-callback observe call:
+	// lastRC must have been reset so we get ErrorUnexpectedValue, not stale ErrorUnspecified.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, _ *library) Return {
+		return Success
+	}
+	report, ret = l.SwitchAttestationReport(session, nonce, "uuid-2b")
+	require.Equal(t, ErrorUnexpectedValue, ret)
+	require.Nil(t, report)
+
+	// Third call: observe returns Success, callback passes NULL data with Success rc.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, lib *library) Return {
+		dispatchAttestationReportCallback(nil, 0, lib.handle)
+		return Success
+	}
+	report, ret = l.SwitchAttestationReport(session, nonce, "uuid-3")
+	require.Equal(t, ErrorNilReference, ret)
+	require.Nil(t, report)
+
+	// Fourth call: repopulate, then observe returns Success without invoking callback.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, lib *library) Return {
+		lib.handleAttestationReportCallback([]uint8{5, 6}, Success)
+		return Success
+	}
+	report, ret = l.SwitchAttestationReport(session, nonce, "uuid-4")
+	require.Equal(t, Success, ret)
+	require.Equal(t, []uint8{5, 6}, report)
+
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationReportFunc = func(_ *Session, _ string, _ *library) Return {
+		return Success
+	}
+	report, ret = l.SwitchAttestationReport(session, nonce, "uuid-5")
+	require.Equal(t, ErrorUnexpectedValue, ret)
+	require.Nil(t, report)
+}
+
+func TestAttestationCertificateChainCallbackErrorAndStaleState(t *testing.T) {
+	l := newTestLibrary(&dynamicLibraryMock{})
+	require.Equal(t, Success, l.Init())
+	defer l.Shutdown()
+
+	session := &Session{}
+
+	// First call succeeds and populates lastAttestationCertChain.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, lib *library) Return {
+		invokeAttestationCertChainCallbackForTest([]uint8{7, 8, 9}, 3, Success, lib.handle)
+		return Success
+	}
+	certChain, ret := l.SwitchAttestationCertificateChain(session, "uuid-1")
+	require.Equal(t, Success, ret)
+	require.Equal(t, []uint8{7, 8, 9}, certChain)
+
+	// Second call: observe returns Success, but callback reports error with NULL data.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, lib *library) Return {
+		dispatchAttestationCertificateChainCallback(nil, -128, lib.handle)
+		return Success
+	}
+	certChain, ret = l.SwitchAttestationCertificateChain(session, "uuid-2")
+	require.Equal(t, ErrorUnspecified, ret)
+	require.Nil(t, certChain)
+
+	// Immediately follow the failed callback with a no-callback observe call:
+	// lastRC must have been reset so we get ErrorUnexpectedValue, not stale ErrorUnspecified.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, _ *library) Return {
+		return Success
+	}
+	certChain, ret = l.SwitchAttestationCertificateChain(session, "uuid-2b")
+	require.Equal(t, ErrorUnexpectedValue, ret)
+	require.Nil(t, certChain)
+
+	// Third call: observe returns Success, callback passes NULL data with Success rc.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, lib *library) Return {
+		dispatchAttestationCertificateChainCallback(nil, 0, lib.handle)
+		return Success
+	}
+	certChain, ret = l.SwitchAttestationCertificateChain(session, "uuid-3")
+	require.Equal(t, ErrorNilReference, ret)
+	require.Nil(t, certChain)
+
+	// Fourth call: repopulate, then observe returns Success without invoking callback.
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, lib *library) Return {
+		lib.handleAttestationCertificateChainCallback([]uint8{10, 11}, Success)
+		return Success
+	}
+	certChain, ret = l.SwitchAttestationCertificateChain(session, "uuid-4")
+	require.Equal(t, Success, ret)
+	require.Equal(t, []uint8{10, 11}, certChain)
+
+	l.nscqBindings.(*mockBindings).sessionPathObserveAttestationCertificateChainFunc = func(_ *Session, _ string, _ *library) Return {
+		return Success
+	}
+	certChain, ret = l.SwitchAttestationCertificateChain(session, "uuid-5")
+	require.Equal(t, ErrorUnexpectedValue, ret)
+	require.Nil(t, certChain)
 }
