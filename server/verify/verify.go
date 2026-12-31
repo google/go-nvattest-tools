@@ -68,7 +68,6 @@ type Options struct {
 	DisableRIMCheck    bool                // If true, skip RIM check for driver + vbios for GPU, and bios for switch.
 	DisableOCSPCheck   bool                // If true, skip OCSP check for certificate chain.
 	DeviceRootCertPool *x509.CertPool      // Roots for device certificate and OCSP responder chains. If nil, defaults to cert.DeviceRootCertPool. An empty pool rejects all chains.
-	rimSchemaPath      string              // rimSchemaPath is the path to the RIM schema file that is used to validate the RIM XML file.
 	RimClient          rim.Client          // RIM client to fetch RIM data, including driver+vbios for GPU, and bios for switch.
 	OcspClient         nvattestocsp.Client // OCSP client to fetch OCSP responses for RIM and device certificate chains.
 	GpuOpts            GPUOpts             // GPU-specific configs for verifying GPU attestation.
@@ -161,7 +160,7 @@ type SwitchOpts struct {
 
 // Evaluator is an interface for accessing RIM data and evaluating it.
 type Evaluator interface {
-	ValidateSchema(schemaPath string) error
+	ValidateSchema() error
 	VerifyXMLSignature(now time.Time) error
 	ColloquialVersion() string
 	CertificateChain() []*x509.Certificate
@@ -480,7 +479,7 @@ var defaultVerifyCertificateChainWithOCSP = func(ctx context.Context, certChain 
 var defaultVerifyRIM = func(ctx context.Context, opts Options, rimData Evaluator, version string) (*pb.RimState, error) {
 	finalRimState := &pb.RimState{}
 	// 1. Validate the RIM Schema.
-	if err := rimData.ValidateSchema(opts.rimSchemaPath); err != nil {
+	if err := rimData.ValidateSchema(); err != nil {
 		return finalRimState, fmt.Errorf("%w: %v", ErrRimVerificationFailed, err)
 	}
 	finalRimState.SchemaValidated = true

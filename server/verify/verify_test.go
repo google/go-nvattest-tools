@@ -13,8 +13,6 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -871,16 +869,12 @@ func TestRIMState(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(t)
 			}
-			tempDir := t.TempDir()
-			opts := Options{rimSchemaPath: filepath.Join(tempDir, "schema.xsd"), Now: &TimeSet{
+			opts := Options{Now: &TimeSet{
 				GPUCertChain:        currentTime,
 				RIMCertChain:        currentTime,
 				RIMOCSPCertChain:    currentTime,
 				DeviceOCSPCertChain: currentTime,
 			}}
-			if err := os.WriteFile(opts.rimSchemaPath, []byte("<schema/>"), 0644); err != nil {
-				t.Fatalf("Failed to write schema file: %v", err)
-			}
 			opts.verifyCertificateChain = func(_ *x509.CertPool, _ []*x509.Certificate, _ int, _ time.Time, keyUsages ...x509.ExtKeyUsage) error {
 				return tc.mockCertChainErr
 			}

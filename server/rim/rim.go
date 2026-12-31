@@ -4,7 +4,6 @@ package rim
 import (
 	"context"
 	"crypto/x509"
-	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -13,21 +12,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/beevik/etree"
 	"github.com/google/go-nvattest-tools/server/cert"
-	"github.com/google/go-nvattest-tools/server/rim/internal/libxml2xsd"
 )
 
 var (
-	// DefaultSchema is the default XSD schema for RIM Verification.
-	//
-	//go:embed valid_schema.xsd
-	DefaultSchema []byte
 	// ErrRootElementNil is returned when the root element of the XML is nil.
 	ErrRootElementNil = errors.New("xml root element is nil")
 	// ErrElementNotFound is returned when an element is not found in the XML.
@@ -245,44 +238,15 @@ func Parse(rimBytes []byte) (*Data, error) {
 	}, nil
 }
 
-// ValidateSchema validates the RIM against the schema.
-// reference to equivalent nvtrust library logic : https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/attestation_sdk/src/nv_attestation_sdk/verifiers/nv_switch_verifier/rim/__init__.py#L150
-func (d *Data) ValidateSchema(schemaPath string) error {
-	var schemaBytes []byte
-	var err error
-
-	if schemaPath != "" {
-		schemaBytes, err = os.ReadFile(schemaPath)
-		if err != nil {
-			return fmt.Errorf("%w: could not read schema file: %v", ErrRimSchemaValidationFailed, err)
-		}
-	} else {
-		schemaBytes = DefaultSchema
+// ValidateSchema validates the RIM against the ISO/IEC 19770-2:2015 SWID tag schema.
+func (d *Data) ValidateSchema() error {
+	if d == nil {
+		return fmt.Errorf("%w: %w", ErrRimSchemaValidationFailed, ErrRootElementNil)
 	}
-	schema, err := libxml2xsd.ParseSchema(schemaBytes)
-	if err != nil {
-		return fmt.Errorf("%w: could not parse schema file: %v", ErrRimSchemaValidationFailed, err)
-	}
-	defer schema.Free()
-
-	docForWrite := etree.NewDocument()
-	docForWrite.SetRoot(d.root)
-	xmlString, err := docForWrite.WriteToString()
-	if err != nil {
-		return fmt.Errorf("%w: could not write document to string: %v", ErrRimSchemaValidationFailed, err)
-	}
-
-	docToValidate, err := libxml2xsd.ParseString(xmlString)
-	if err != nil {
-		return fmt.Errorf("%w: could not parse document: %v", ErrRimSchemaValidationFailed, err)
-	}
-	defer docToValidate.Free()
-
-	if err := schema.Validate(docToValidate); err != nil {
-		return fmt.Errorf("%w: %v", ErrRimSchemaValidationFailed, err.Error())
+	if err := validateSWIDSchema(d.root); err != nil {
+		return fmt.Errorf("%w: %w", ErrRimSchemaValidationFailed, err)
 	}
 	return nil
-
 }
 
 // VerifyXMLSignature verifies the signature of the XML.
