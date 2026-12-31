@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-nvattest-tools/abi"
@@ -28,6 +29,7 @@ import (
 	"github.com/google/go-nvattest-tools/server/validate"
 	"github.com/google/go-nvattest-tools/server/verify"
 	testhelpers "github.com/google/go-nvattest-tools/testing"
+	"github.com/google/go-nvattest-tools/testing/testdata"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
@@ -492,11 +494,11 @@ func TestVerifySystemQuotes(t *testing.T) {
 			tc.opts.validateModesFn = func(*nvattestpb.GpuAttestationQuote, string) error {
 				return tc.validateModesErr
 			}
-			tc.opts.verifyGpuInfoFn = func(context.Context, *nvattestpb.GpuInfo, verify.Options) (*nvattestpb.GpuInfoState, error) {
-				return &nvattestpb.GpuInfoState{GpuUuid: "gpu-verified"}, tc.gpuInfoErr
+			tc.opts.verifyGpuInfoFn = func(context.Context, *nvattestpb.GpuInfo, verify.Options) (*nvattestpb.GpuInfoState, *verify.VerifiedGpuRIMs, error) {
+				return &nvattestpb.GpuInfoState{GpuUuid: "gpu-verified"}, nil, tc.gpuInfoErr
 			}
-			tc.opts.verifySwitchInfoFn = func(context.Context, *nvattestpb.SwitchInfo, verify.Options) (*nvattestpb.SwitchInfoState, error) {
-				return &nvattestpb.SwitchInfoState{SwitchUuid: "switch-verified", BiosVersion: "1.2.3.4"}, tc.switchInfoErr
+			tc.opts.verifySwitchInfoFn = func(context.Context, *nvattestpb.SwitchInfo, verify.Options) (*nvattestpb.SwitchInfoState, *verify.VerifiedRIM, error) {
+				return &nvattestpb.SwitchInfoState{SwitchUuid: "switch-verified", BiosVersion: "1.2.3.4"}, nil, tc.switchInfoErr
 			}
 			tc.opts.validateAttestationReportFn = func(_ context.Context, _ []byte, opts validate.Options) error {
 				if opts.AttestationType == abi.GPU {
@@ -528,5 +530,106 @@ func TestVerifySystemQuotes(t *testing.T) {
 				t.Errorf("VerifySystemQuotes() Switch state mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestVerifySystemQuotesForwardsVerifiedRIMsPerDevice(t *testing.T) {
+	gpu1Driver := &verify.VerifiedRIM{}
+	gpu1Vbios := &verify.VerifiedRIM{}
+	sw1Bios := &verify.VerifiedRIM{}
+
+	var seenGPUDriver []*verify.VerifiedRIM
+	var seenGPUVbios []*verify.VerifiedRIM
+	var seenSwitchBios []*verify.VerifiedRIM
+
+	opts := Options{
+		GPUValidationOpts:      validate.Options{AttestationType: abi.GPU},
+		NVSwitchValidationOpts: validate.Options{AttestationType: abi.SWITCH},
+		validateModesFn:        func(*nvattestpb.GpuAttestationQuote, string) error { return nil },
+		verifyGpuInfoFn: func(_ context.Context, g *nvattestpb.GpuInfo, _ verify.Options) (*nvattestpb.GpuInfoState, *verify.VerifiedGpuRIMs, error) {
+			if g.GetUuid() == "gpu1" {
+				return &nvattestpb.GpuInfoState{GpuUuid: "gpu1"}, &verify.VerifiedGpuRIMs{Driver: gpu1Driver, Vbios: gpu1Vbios}, nil
+			}
+			// Second GPU returns nil RIMs to verify gpu1's RIMs do not leak across loop iterations.
+			return &nvattestpb.GpuInfoState{GpuUuid: g.GetUuid()}, nil, nil
+		},
+		verifySwitchInfoFn: func(_ context.Context, s *nvattestpb.SwitchInfo, _ verify.Options) (*nvattestpb.SwitchInfoState, *verify.VerifiedRIM, error) {
+			if s.GetUuid() == "sw1" {
+				return &nvattestpb.SwitchInfoState{SwitchUuid: "sw1", BiosVersion: "1.0"}, sw1Bios, nil
+			}
+			return &nvattestpb.SwitchInfoState{SwitchUuid: s.GetUuid(), BiosVersion: "1.0"}, nil, nil
+		},
+		validateAttestationReportFn: func(_ context.Context, _ []byte, valOpts validate.Options) error {
+			if valOpts.AttestationType == abi.GPU {
+				seenGPUDriver = append(seenGPUDriver, valOpts.VerifiedDriverRIM)
+				seenGPUVbios = append(seenGPUVbios, valOpts.VerifiedVbiosRIM)
+			} else {
+				seenSwitchBios = append(seenSwitchBios, valOpts.VerifiedVbiosRIM)
+			}
+			return nil
+		},
+	}
+
+	gpuQuote := &nvattestpb.GpuAttestationQuote{GpuInfos: []*nvattestpb.GpuInfo{{Uuid: "gpu1"}, {Uuid: "gpu2"}}}
+	switchQuote := &nvattestpb.SwitchAttestationQuote{SwitchInfos: []*nvattestpb.SwitchInfo{{Uuid: "sw1"}, {Uuid: "sw2"}}}
+
+	if _, _, err := VerifySystemQuotes(t.Context(), gpuQuote, switchQuote, opts); err != nil {
+		t.Fatalf("VerifySystemQuotes() unexpected error: %v", err)
+	}
+	if len(seenGPUDriver) != 2 || seenGPUDriver[0] != gpu1Driver || seenGPUDriver[1] != nil {
+		t.Errorf("GPU VerifiedDriverRIM forwarding = %v, want [%p <nil>]", seenGPUDriver, gpu1Driver)
+	}
+	if len(seenGPUVbios) != 2 || seenGPUVbios[0] != gpu1Vbios || seenGPUVbios[1] != nil {
+		t.Errorf("GPU VerifiedVbiosRIM forwarding = %v, want [%p <nil>]", seenGPUVbios, gpu1Vbios)
+	}
+	if len(seenSwitchBios) != 2 || seenSwitchBios[0] != sw1Bios || seenSwitchBios[1] != nil {
+		t.Errorf("Switch VerifiedVbiosRIM forwarding = %v, want [%p <nil>]", seenSwitchBios, sw1Bios)
+	}
+}
+
+func TestVerifySystemQuotes_DefaultWiringFailsClosedWithoutRIMCheck(t *testing.T) {
+	validTime, err := time.Parse(time.RFC3339, "2025-09-21T00:00:00Z")
+	if err != nil {
+		t.Fatalf("time.Parse failed: %v", err)
+	}
+
+	opts := Options{
+		GPUValidationOpts: validate.Options{
+			AttestationType: abi.GPU,
+			Nonce:           testdata.PpcieAttestationDataSet.Nonce,
+			GpuArch:         nvattestpb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+		},
+		NVSwitchValidationOpts: validate.Options{
+			AttestationType: abi.SWITCH,
+			Nonce:           testdata.PpcieAttestationDataSet.Nonce,
+		},
+		VerificationOpts: verify.Options{
+			DisableOCSPCheck: true,
+			DisableRIMCheck:  true,
+			GpuOpts: verify.GPUOpts{
+				GPUArch:            nvattestpb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+				MaxCertChainLength: 5,
+			},
+			SwitchOpts: verify.SwitchOpts{MaxCertChainLength: 5},
+			Now: &verify.TimeSet{
+				GPUCertChain:    validTime,
+				SwitchCertChain: validTime,
+			},
+		},
+		validateModesFn: func(*nvattestpb.GpuAttestationQuote, string) error { return nil },
+	}
+
+	gpuQuote := &nvattestpb.GpuAttestationQuote{
+		GpuInfos: testdata.PpcieAttestationDataSet.GpuAttestationQuote.GetGpuInfos()[:1],
+	}
+	switchQuote := &nvattestpb.SwitchAttestationQuote{
+		SwitchInfos: testdata.PpcieAttestationDataSet.SwitchAttestationQuote.GetSwitchInfos()[:1],
+	}
+
+	if _, _, err := VerifySystemQuotes(t.Context(), gpuQuote, nil, opts); !errors.Is(err, validate.ErrUnverifiedRIM) {
+		t.Errorf("VerifySystemQuotes(gpu only, default wiring) err = %v, want %v", err, validate.ErrUnverifiedRIM)
+	}
+	if _, _, err := VerifySystemQuotes(t.Context(), nil, switchQuote, opts); !errors.Is(err, validate.ErrUnverifiedRIM) {
+		t.Errorf("VerifySystemQuotes(switch only, default wiring) err = %v, want %v", err, validate.ErrUnverifiedRIM)
 	}
 }

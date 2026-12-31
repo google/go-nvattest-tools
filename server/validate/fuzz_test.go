@@ -15,20 +15,30 @@
 package validate
 
 import (
-	"encoding/base64"
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/go-nvattest-tools/abi"
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
-	nvrimpb "github.com/google/go-nvattest-tools/proto/nvrim"
-	"github.com/google/go-nvattest-tools/server/rim/nvidiarim"
+	"github.com/google/go-nvattest-tools/server/verify"
 	"github.com/google/go-nvattest-tools/testing/testdata"
 )
 
 func hopperValidateOptions(tb testing.TB) Options {
 	tb.Helper()
+	validTime, err := time.Parse(time.RFC3339, "2025-09-21T00:00:00Z")
+	if err != nil {
+		tb.Fatalf("time.Parse() failed: %v", err)
+	}
+	verifyOpts := verify.Options{
+		DisableOCSPCheck: true,
+		Now: &verify.TimeSet{
+			RIMCertChain:     validTime,
+			RIMOCSPCertChain: validTime,
+		},
+	}
 	driverRIM, err := testdata.ReadXMLFile("rim/NV_GPU_DRIVER_GH100_550.90.07.xml")
 	if err != nil {
 		tb.Fatalf("testdata.ReadXMLFile(driver RIM) failed: %v", err)
@@ -37,20 +47,23 @@ func hopperValidateOptions(tb testing.TB) Options {
 	if err != nil {
 		tb.Fatalf("testdata.ReadXMLFile(vbios RIM) failed: %v", err)
 	}
-	rims := nvrimpb.NvidiaRims_builder{
-		RimsData: map[string]string{
-			testdata.ExpectedGpuDriverRimFileID: base64.StdEncoding.EncodeToString(driverRIM),
-			testdata.ExpectedGpuVbiosRimFileID:  base64.StdEncoding.EncodeToString(vbiosRIM),
-		},
-	}.Build()
 	td := testdata.RawGpuAttestationReportTestData
+	_, verifiedDriverRIM, err := verify.RIM(tb.Context(), testdata.ExpectedGpuDriverRimFileID, driverRIM, td.DriverVersion, verifyOpts)
+	if err != nil {
+		tb.Fatalf("verify.RIM(driver RIM) failed: %v", err)
+	}
+	_, verifiedVbiosRIM, err := verify.RIM(tb.Context(), testdata.ExpectedGpuVbiosRimFileID, vbiosRIM, td.VBiosVersion, verifyOpts)
+	if err != nil {
+		tb.Fatalf("verify.RIM(vbios RIM) failed: %v", err)
+	}
 	return Options{
-		Nonce:           td.Nonce,
-		DriverVersion:   td.DriverVersion,
-		VBiosVersion:    td.VBiosVersion,
-		AttestationType: abi.GPU,
-		GpuArch:         pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
-		RimClient:       nvidiarim.NewClient(rims),
+		Nonce:             td.Nonce,
+		DriverVersion:     td.DriverVersion,
+		VBiosVersion:      td.VBiosVersion,
+		AttestationType:   abi.GPU,
+		GpuArch:           pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+		VerifiedDriverRIM: verifiedDriverRIM,
+		VerifiedVbiosRIM:  verifiedVbiosRIM,
 	}
 }
 

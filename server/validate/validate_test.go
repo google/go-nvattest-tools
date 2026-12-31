@@ -9,13 +9,15 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-nvattest-tools/abi"
 	"github.com/google/go-nvattest-tools/server/rim"
 	"github.com/google/go-nvattest-tools/server/utility"
-	testdata "github.com/google/go-nvattest-tools/testing/testdata"
+	"github.com/google/go-nvattest-tools/server/verify"
 	test "github.com/google/go-nvattest-tools/testing"
+	testdata "github.com/google/go-nvattest-tools/testing/testdata"
 	"github.com/stretchr/testify/require"
 
 	pb "github.com/google/go-nvattest-tools/proto/nvattest"
@@ -852,13 +854,22 @@ func TestAttestationReport(t *testing.T) {
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			restoreUtilityFuncs(t)
-			utility.DriverRIMData = func(context.Context, string, *pb.AttestationReport, rim.Client, pb.GpuArchitectureType) (*rim.Data, error) {
+			utility.DriverRIMData = func(_ context.Context, _ string, _ *pb.AttestationReport, client rim.Client, _ pb.GpuArchitectureType) (*rim.Data, error) {
+				if client == nil {
+					t.Errorf("DriverRIMData called with nil rim.Client")
+				}
 				return &rim.Data{}, tc.driverRIMDataErr
 			}
-			utility.GpuVbiosRIMData = func(context.Context, *pb.AttestationReport, rim.Client) (*rim.Data, error) {
+			utility.GpuVbiosRIMData = func(_ context.Context, _ *pb.AttestationReport, client rim.Client) (*rim.Data, error) {
+				if client == nil {
+					t.Errorf("GpuVbiosRIMData called with nil rim.Client")
+				}
 				return &rim.Data{}, tc.vbiosRIMDataErr
 			}
-			utility.SwitchBiosRIMData = func(context.Context, *pb.AttestationReport, rim.Client) (*rim.Data, error) {
+			utility.SwitchBiosRIMData = func(_ context.Context, _ *pb.AttestationReport, client rim.Client) (*rim.Data, error) {
+				if client == nil {
+					t.Errorf("SwitchBiosRIMData called with nil rim.Client")
+				}
 				return &rim.Data{}, tc.vbiosRIMDataErr
 			}
 			utility.DriverGoldenMeasurements = func(utility.RIMExtractor) ([]rim.GoldenMeasurement, error) {
@@ -876,13 +887,14 @@ func TestAttestationReport(t *testing.T) {
 
 			defaultRimClientCallCount := 0
 			opts := Options{
-				Nonce:           tc.nonce,
-				DriverVersion:   tc.driverVersion,
-				VBiosVersion:    tc.vbiosVersion,
-				AttestationType: tc.attestationType,
-				DisableRefCheck: tc.disableRefCheck,
-				RimClient:       tc.rimClient,
-				GpuArch:         pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+				Nonce:              tc.nonce,
+				DriverVersion:      tc.driverVersion,
+				VBiosVersion:       tc.vbiosVersion,
+				AttestationType:    tc.attestationType,
+				DisableRefCheck:    tc.disableRefCheck,
+				RimClient:          tc.rimClient,
+				GpuArch:            pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+				AllowUnverifiedRIM: true,
 				parseAttestationReport: func(b []byte, at abi.AttestationType) (*pb.AttestationReport, error) {
 					return tc.attestationReportFunc()
 				},
@@ -1277,12 +1289,13 @@ func TestAttestationReportOpaqueRecordsFromRIM(t *testing.T) {
 			}
 
 			got := AttestationReport(context.Background(), rawReport, Options{
-				Nonce:           report.GetSpdmMeasurementRequest().GetNonce(),
-				DriverVersion:   driverVersion,
-				VBiosVersion:    vbiosVersion,
-				AttestationType: abi.GPU,
-				RimClient:       &test.MockRimClient{},
-				GpuArch:         pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+				Nonce:              report.GetSpdmMeasurementRequest().GetNonce(),
+				DriverVersion:      driverVersion,
+				VBiosVersion:       vbiosVersion,
+				AttestationType:    abi.GPU,
+				RimClient:          &test.MockRimClient{},
+				GpuArch:            pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+				AllowUnverifiedRIM: true,
 			})
 
 			if tc.wantErrIs == nil && tc.wantErrAs == nil {
@@ -1450,6 +1463,185 @@ func TestAttestationReportMalformedVBIOSVersion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAttestationReportVerifiedRIMs(t *testing.T) {
+	validTime, err := time.Parse(time.RFC3339, "2025-09-21T00:00:00Z")
+	require.NoError(t, err)
+
+	verifyOpts := verify.Options{
+		DisableOCSPCheck: true,
+		Now: &verify.TimeSet{
+			RIMCertChain:     validTime,
+			RIMOCSPCertChain: validTime,
+		},
+	}
+
+	driverRimXML, err := testdata.ReadXMLFile("rim/NV_GPU_DRIVER_GH100_550.90.07.xml")
+	require.NoError(t, err)
+	vbiosRimXML, err := testdata.ReadXMLFile("rim/NV_GPU_VBIOS_1010_0200_882_96009F0001.xml")
+	require.NoError(t, err)
+
+	_, verifiedDriverRIM, err := verify.RIM(t.Context(), testdata.ExpectedGpuDriverRimFileID, []byte(driverRimXML), testdata.RawGpuAttestationReportTestData.DriverVersion, verifyOpts)
+	require.NoError(t, err)
+	_, verifiedVbiosRIM, err := verify.RIM(t.Context(), testdata.ExpectedGpuVbiosRimFileID, []byte(vbiosRimXML), testdata.RawGpuAttestationReportTestData.VBiosVersion, verifyOpts)
+	require.NoError(t, err)
+	_, wrongIDDriverRIM, err := verify.RIM(t.Context(), "NV_GPU_DRIVER_GH100_999.99.99", []byte(driverRimXML), testdata.RawGpuAttestationReportTestData.DriverVersion, verifyOpts)
+	require.NoError(t, err)
+	_, wrongIDVbiosRIM, err := verify.RIM(t.Context(), "NV_GPU_VBIOS_1010_0200_882_0000000000", []byte(vbiosRimXML), testdata.RawGpuAttestationReportTestData.VBiosVersion, verifyOpts)
+	require.NoError(t, err)
+
+	newFailingClient := func(t *testing.T) rim.Client {
+		t.Helper()
+		return &test.MockRimClient{
+			FetchRIMFunc: func(ctx context.Context, rimID string) ([]byte, error) {
+				t.Errorf("unexpected FetchRIM(%q) call when verified RIMs should be reused or fail closed", rimID)
+				return nil, fmt.Errorf("unexpected fetch %q", rimID)
+			},
+		}
+	}
+
+	baseGPUOpts := func(t *testing.T) Options {
+		t.Helper()
+		return Options{
+			Nonce:           testdata.RawGpuAttestationReportTestData.Nonce,
+			DriverVersion:   testdata.RawGpuAttestationReportTestData.DriverVersion,
+			VBiosVersion:    testdata.RawGpuAttestationReportTestData.VBiosVersion,
+			AttestationType: abi.GPU,
+			GpuArch:         pb.GpuArchitectureType_GPU_ARCHITECTURE_HOPPER,
+			RimClient:       newFailingClient(t),
+		}
+	}
+
+	t.Run("gpu_succeeds_with_verified_rims_and_zero_fetches", func(t *testing.T) {
+		opts := baseGPUOpts(t)
+		opts.VerifiedDriverRIM = verifiedDriverRIM
+		opts.VerifiedVbiosRIM = verifiedVbiosRIM
+		err := AttestationReport(t.Context(), testdata.RawGpuAttestationReportTestData.RawAttestationReport, opts)
+		require.NoError(t, err)
+	})
+
+	t.Run("gpu_fails_closed_without_verified_rims", func(t *testing.T) {
+		err := AttestationReport(t.Context(), testdata.RawGpuAttestationReportTestData.RawAttestationReport, baseGPUOpts(t))
+		require.ErrorIs(t, err, ErrUnverifiedRIM)
+	})
+
+	t.Run("gpu_fails_closed_when_vbios_rim_missing", func(t *testing.T) {
+		opts := baseGPUOpts(t)
+		opts.VerifiedDriverRIM = verifiedDriverRIM
+		err := AttestationReport(t.Context(), testdata.RawGpuAttestationReportTestData.RawAttestationReport, opts)
+		require.ErrorIs(t, err, ErrUnverifiedRIM)
+	})
+
+	t.Run("gpu_fails_closed_on_zero_value_verified_driver_rim", func(t *testing.T) {
+		opts := baseGPUOpts(t)
+		opts.VerifiedDriverRIM = &verify.VerifiedRIM{}
+		opts.VerifiedVbiosRIM = verifiedVbiosRIM
+		err := AttestationReport(t.Context(), testdata.RawGpuAttestationReportTestData.RawAttestationReport, opts)
+		require.ErrorIs(t, err, ErrUnverifiedRIM)
+	})
+
+	t.Run("gpu_fails_closed_on_zero_value_verified_vbios_rim", func(t *testing.T) {
+		opts := baseGPUOpts(t)
+		opts.VerifiedDriverRIM = verifiedDriverRIM
+		opts.VerifiedVbiosRIM = &verify.VerifiedRIM{}
+		err := AttestationReport(t.Context(), testdata.RawGpuAttestationReportTestData.RawAttestationReport, opts)
+		require.ErrorIs(t, err, ErrUnverifiedRIM)
+	})
+
+	t.Run("gpu_rejects_mismatched_driver_rim_file_id", func(t *testing.T) {
+		opts := baseGPUOpts(t)
+		opts.VerifiedDriverRIM = wrongIDDriverRIM
+		opts.VerifiedVbiosRIM = verifiedVbiosRIM
+		err := AttestationReport(t.Context(), testdata.RawGpuAttestationReportTestData.RawAttestationReport, opts)
+		var mismatchErr *RIMFileIDMismatchError
+		require.ErrorAs(t, err, &mismatchErr)
+		require.Contains(t, mismatchErr.Error(), "NV_GPU_DRIVER_GH100_999.99.99")
+		require.Contains(t, mismatchErr.Error(), testdata.ExpectedGpuDriverRimFileID)
+	})
+
+	t.Run("gpu_rejects_mismatched_vbios_rim_file_id", func(t *testing.T) {
+		opts := baseGPUOpts(t)
+		opts.VerifiedDriverRIM = verifiedDriverRIM
+		opts.VerifiedVbiosRIM = wrongIDVbiosRIM
+		err := AttestationReport(t.Context(), testdata.RawGpuAttestationReportTestData.RawAttestationReport, opts)
+		var mismatchErr *RIMFileIDMismatchError
+		require.ErrorAs(t, err, &mismatchErr)
+		require.Contains(t, mismatchErr.Error(), "NV_GPU_VBIOS_1010_0200_882_0000000000")
+		require.Contains(t, mismatchErr.Error(), testdata.ExpectedGpuVbiosRimFileID)
+	})
+
+	t.Run("switch_succeeds_with_verified_rim_and_zero_fetches", func(t *testing.T) {
+		restoreUtilityFuncs(t)
+		const switchFileID = "NV_SWITCH_BIOS_5612_0002_890_96106D0001"
+		_, verifiedSwitchRIM, err := verify.RIM(t.Context(), switchFileID, []byte(vbiosRimXML), testdata.RawGpuAttestationReportTestData.VBiosVersion, verifyOpts)
+		require.NoError(t, err)
+
+		reportProto, err := abi.RawAttestationReportToProto(testdata.RawSwitchAttestationReportTestData.RawAttestationReport, abi.SWITCH)
+		require.NoError(t, err)
+		var wantMeasurements []rim.GoldenMeasurement
+		for _, block := range reportProto.GetSpdmMeasurementResponse().GetMeasurementRecord().GetMeasurementBlocks() {
+			wantMeasurements = append(wantMeasurements, rim.GoldenMeasurement{
+				Component:    "switch",
+				Values:       []string{hex.EncodeToString(block.GetDmtfMeasurement().GetValue())},
+				Index:        int(block.GetIndex()) - 1,
+				Size:         len(block.GetDmtfMeasurement().GetValue()),
+				Alternatives: 1,
+				Active:       true,
+			})
+		}
+
+		var gotExtractor utility.RIMExtractor
+		utility.VbiosGoldenMeasurements = func(ext utility.RIMExtractor) ([]rim.GoldenMeasurement, error) {
+			gotExtractor = ext
+			return wantMeasurements, nil
+		}
+
+		err = AttestationReport(t.Context(), testdata.RawSwitchAttestationReportTestData.RawAttestationReport, Options{
+			Nonce:            testdata.RawSwitchAttestationReportTestData.Nonce,
+			VBiosVersion:     testdata.RawSwitchAttestationReportTestData.VBiosVersion,
+			AttestationType:  abi.SWITCH,
+			VerifiedVbiosRIM: verifiedSwitchRIM,
+			RimClient:        newFailingClient(t),
+		})
+		require.NoError(t, err)
+		require.Equal(t, verifiedSwitchRIM, gotExtractor)
+	})
+
+	t.Run("switch_fails_closed_without_verified_rim", func(t *testing.T) {
+		err := AttestationReport(t.Context(), testdata.RawSwitchAttestationReportTestData.RawAttestationReport, Options{
+			Nonce:           testdata.RawSwitchAttestationReportTestData.Nonce,
+			VBiosVersion:    testdata.RawSwitchAttestationReportTestData.VBiosVersion,
+			AttestationType: abi.SWITCH,
+			RimClient:       newFailingClient(t),
+		})
+		require.ErrorIs(t, err, ErrUnverifiedRIM)
+	})
+
+	t.Run("switch_fails_closed_on_zero_value_verified_rim", func(t *testing.T) {
+		err := AttestationReport(t.Context(), testdata.RawSwitchAttestationReportTestData.RawAttestationReport, Options{
+			Nonce:            testdata.RawSwitchAttestationReportTestData.Nonce,
+			VBiosVersion:     testdata.RawSwitchAttestationReportTestData.VBiosVersion,
+			AttestationType:  abi.SWITCH,
+			VerifiedVbiosRIM: &verify.VerifiedRIM{},
+			RimClient:        newFailingClient(t),
+		})
+		require.ErrorIs(t, err, ErrUnverifiedRIM)
+	})
+
+	t.Run("switch_rejects_mismatched_bios_rim_file_id", func(t *testing.T) {
+		err := AttestationReport(t.Context(), testdata.RawSwitchAttestationReportTestData.RawAttestationReport, Options{
+			Nonce:            testdata.RawSwitchAttestationReportTestData.Nonce,
+			VBiosVersion:     testdata.RawSwitchAttestationReportTestData.VBiosVersion,
+			AttestationType:  abi.SWITCH,
+			VerifiedVbiosRIM: wrongIDVbiosRIM,
+			RimClient:        newFailingClient(t),
+		})
+		var mismatchErr *RIMFileIDMismatchError
+		require.ErrorAs(t, err, &mismatchErr)
+		require.Contains(t, mismatchErr.Error(), "switch BIOS")
+		require.Contains(t, mismatchErr.Error(), "NV_SWITCH_BIOS_5612_0002_890_96106D0001")
+	})
 }
 
 func TestDoMeasurementsMatchReadsFirstNVDEC0Status(t *testing.T) {

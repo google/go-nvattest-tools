@@ -125,9 +125,14 @@ func formatSwitchBiosVersion(version []byte) string {
 	return string(version)
 }
 
-// driverRIMFileID returns the file ID for the driver RIM.
-// reference to equivalent nvtrust library logic : https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/cc_admin_utils.py#L433
-func driverRIMFileID(driverVersion string, opaqueFieldDataList []*pb.OpaqueFieldData, gpuArch pb.GpuArchitectureType) (string, error) {
+// DriverRIMFileID returns the driver RIM file ID for gpuArch and driverVersion.
+// For GPU_ARCHITECTURE_HOPPER it returns "NV_GPU_DRIVER_GH100_<driverVersion>".
+// For GPU_ARCHITECTURE_BLACKWELL it extracts the null-terminated chip info from
+// opaqueFieldDataList (OPAQUE_FIELD_ID_CHIP_INFO) and returns
+// "NV_GPU_CC_DRIVER_<chipInfo>_<driverVersion>".
+// It returns an error for unsupported GPU architectures.
+// Reference: https://github.com/NVIDIA/nvtrust/blob/main/guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/cc_admin_utils.py#L433
+func DriverRIMFileID(driverVersion string, opaqueFieldDataList []*pb.OpaqueFieldData, gpuArch pb.GpuArchitectureType) (string, error) {
 	var prefix string
 
 	switch gpuArch {
@@ -191,7 +196,7 @@ var rimParse = rim.Parse
 // DriverRIMData returns the RIM data for the GPU device driver.
 var DriverRIMData = func(ctx context.Context, driverVersion string, reportProto *pb.AttestationReport, rimClient rim.Client, gpuArch pb.GpuArchitectureType) (*rim.Data, error) {
 	opaqueFieldDataList := reportProto.SpdmMeasurementResponse.GetOpaqueData().GetOpaqueFieldData()
-	fileID, err := driverRIMFileID(driverVersion, opaqueFieldDataList, gpuArch)
+	fileID, err := DriverRIMFileID(driverVersion, opaqueFieldDataList, gpuArch)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get driver RIM file ID: %w", err)
 	}

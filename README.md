@@ -80,7 +80,7 @@ func verifySPT(gpuInfo *pb.GpuInfo, nonce []byte) {
     opts := spt.Options{
         Validation: validate.Options{
             Nonce:           nonce,
-            DisableRefCheck: true, // Set to false to enable RIM measurement checks.
+            DisableRefCheck: true, // Set to false to enable RIM measurement checks (requires DisableRIMCheck: false or AllowUnverifiedRIM: true).
         },
         Verification: verify.Options{
             DisableOCSPCheck: true, // Set to false to enable OCSP checks.

@@ -37,8 +37,8 @@ type Options struct {
 	ExpectedSwitchCount int
 
 	// private fields for testing via dependency injection.
-	verifyGpuInfoFn             func(ctx context.Context, gpuInfo *pb.GpuInfo, opts verify.Options) (*pb.GpuInfoState, error)
-	verifySwitchInfoFn          func(ctx context.Context, switchInfo *pb.SwitchInfo, opts verify.Options) (*pb.SwitchInfoState, error)
+	verifyGpuInfoFn             func(ctx context.Context, gpuInfo *pb.GpuInfo, opts verify.Options) (*pb.GpuInfoState, *verify.VerifiedGpuRIMs, error)
+	verifySwitchInfoFn          func(ctx context.Context, switchInfo *pb.SwitchInfo, opts verify.Options) (*pb.SwitchInfoState, *verify.VerifiedRIM, error)
 	validateAttestationReportFn func(ctx context.Context, rawAttestationReport []uint8, opts validate.Options) error
 	validateModesFn             func(gpuQuote *pb.GpuAttestationQuote, mode string) error
 }
